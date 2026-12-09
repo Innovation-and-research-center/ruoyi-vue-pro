@@ -209,6 +209,7 @@ public class BpmTaskWithdrawService {
         if (request == null || (!all && (request.getMembers() == null || request.getMembers().isEmpty() || request.getMembers().size() > 200)))
             throw exception(TASK_WITHDRAW_INVALID, "请选择需要撤回的未完成成员");
         HistoricTaskInstance source = source(userId, request.getSourceTaskId());
+        BpmIndependentDispatchService.markRequest(repositoryService.getBpmnModel(source.getProcessDefinitionId()));
         if (!all) requirePartialAllowed(source);
         managementService.executeCommand(context -> {
             ExecutionEntity process = CommandContextUtil.getExecutionEntityManager().findById(source.getProcessInstanceId());
@@ -271,7 +272,10 @@ public class BpmTaskWithdrawService {
             if (!director || sources.values().stream().noneMatch(related -> hasRestoredSourceTask(related, process))) {
                 Set<String> waitingScopes = pending.stream().map(VariableInstance::getExecutionId).collect(Collectors.toSet());
                 if (waitingScopes.size() > 1) throw exception(TASK_WITHDRAW_INVALID, "待汇总派发分属不同执行范围，暂不能撤回");
-                restoreSource(source, process, waitingScopes.isEmpty() ? null
+                boolean originalRestored = BpmnModelUtils.isIndependent(repositoryService.getBpmnModel(
+                        source.getProcessDefinitionId()).getFlowElement(source.getTaskDefinitionKey()))
+                        && restoreWaitingMember(source, process);
+                if (!originalRestored) restoreSource(source, process, waitingScopes.isEmpty() ? null
                         : CommandContextUtil.getExecutionEntityManager().findById(waitingScopes.iterator().next()));
             }
             for (String scopeId : pending.stream().map(VariableInstance::getExecutionId).collect(Collectors.toSet())) {
@@ -344,6 +348,7 @@ public class BpmTaskWithdrawService {
         if (finished.stream().anyMatch(task -> !task.getId().equals(source.getId())
                 && !task.getEndTime().before(source.getEndTime()))) return false;
         root.forceUpdate();
+        BpmIndependentDispatchService.withdraw(root, source.getId());
         BpmDispatchSources.withdrawPending(root.getParent(), source.getId(), node);
         root.setVariableLocal("nrOfCompletedInstances", completed - 1);
         root.setVariableLocal("nrOfActiveInstances", active + 1);
@@ -380,6 +385,11 @@ public class BpmTaskWithdrawService {
             sources.removeAll(removedSources);
             if (sources.isEmpty()) { origins.remove(user.toString()); removed.add(user); }
             else origins.put(user.toString(), sources);
+            for (BpmTaskWithdrawTargetRespVO row : chosen) {
+                if (root.getId().equals(row.getExecutionId()) && row.getTaskId() != null && user.equals(row.getUserId())) {
+                    flowableTaskService.setVariableLocal(row.getTaskId(), BpmDispatchSources.TASK_ORIGINS, sources);
+                }
+            }
             for (String id : removedSources) BpmDispatchSources.forget(root, id, node.getId(), user);
         }
         root.setVariableLocal(BpmDispatchSources.SOURCES, origins);
@@ -516,6 +526,9 @@ public class BpmTaskWithdrawService {
         }
         if (!BpmRegisterTaskUtils.isRegisterTask(node)) branch.setVariableLocal(BpmDispatchSources.NEW_MEMBERS,
                 Collections.singletonMap(node.getId(), new LinkedHashSet<>(Collections.singleton(Long.valueOf(source.getAssignee())))));
+        if (BpmnModelUtils.independentDelayedTargets(model).contains(node.getId())) {
+            BpmDispatchSources.prepareDefault(runtimeService, branch.getId(), source.getId(), node.getId());
+        }
         // 来源恢复不主动发送短信；本次撤回没有提供新的短信发送选择。
         BpmTaskSmsPolicy.prepareDefault(runtimeService, branch.getId(), node.getId(), false);
         process.setVariableLocal(RESTORED + source.getId(), branch.getId());

@@ -37,6 +37,8 @@ public interface BpmMessageService {
      */
     void sendMessageWhenTaskAssigned(@Valid BpmMessageSendWhenTaskCreatedReqDTO reqDTO);
 
+    void sendSharedTaskSms(Long tenantId, BpmMessageSendWhenTaskCreatedReqDTO reqDTO);
+
     /**
      * 向待认领任务的候选人发送通知
      */

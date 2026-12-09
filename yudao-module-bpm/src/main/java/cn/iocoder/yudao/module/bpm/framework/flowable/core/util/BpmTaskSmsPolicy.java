@@ -5,6 +5,9 @@ import org.flowable.engine.delegate.DelegateExecution;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.Collections;
 import java.util.Collection;
 
 /**
@@ -41,9 +44,34 @@ public final class BpmTaskSmsPolicy {
         });
     }
 
+    private static final String REMINDERS = "bpm_task_sms_pending_reminders_";
+
+    public static void requestSharedReminder(RuntimeService runtime, String scope, String target, String source) {
+        String key = REMINDERS + target;
+        Object pending = runtime.getVariableLocal(scope, key);
+        Set<String> sources = new LinkedHashSet<>();
+        if (pending instanceof Collection) for (Object id : (Collection<?>) pending) sources.add(id.toString());
+        sources.add(source);
+        runtime.setVariableLocal(scope, key, sources);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Set<String> takeSharedReminders(DelegateExecution execution) {
+        String key = REMINDERS + execution.getCurrentActivityId();
+        Set<String> sources = (Set<String>) execution.getVariable(key);
+        execution.removeVariable(key);
+        return sources == null ? Collections.emptySet() : sources;
+    }
+
     public static void prepareDefault(RuntimeService runtimeService, String executionId,
                                       String targetNode, Boolean sendSms) {
         runtimeService.setVariableLocal(executionId, key(targetNode, "*"), !Boolean.FALSE.equals(sendSms));
+    }
+
+    public static void mergeDefault(RuntimeService runtimeService, String executionId, String node, Boolean sendSms) {
+        String key = key(node, "*");
+        boolean previous = Boolean.TRUE.equals(runtimeService.getVariableLocal(executionId, key));
+        runtimeService.setVariableLocal(executionId, key, previous || !Boolean.FALSE.equals(sendSms));
     }
 
     /** 在人数和名单已经确定时调用；包括顺序会签还没有创建 Task 的成员。 */

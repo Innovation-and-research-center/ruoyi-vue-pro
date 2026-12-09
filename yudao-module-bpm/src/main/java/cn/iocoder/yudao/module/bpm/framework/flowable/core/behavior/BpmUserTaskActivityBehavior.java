@@ -83,6 +83,10 @@ public class BpmUserTaskActivityBehavior extends UserTaskActivityBehavior {
         task.setVariableLocal(BpmTaskSmsPolicy.TASK_SEND_SMS, BpmTaskSmsPolicy.forMember(execution, assigneeUserId));
         // 第二步，设置作为负责人
         if (assigneeUserId != null) {
+            java.util.Collection<?> origins = BpmDispatchSources.memberOrigins(
+                    (org.flowable.engine.impl.persistence.entity.ExecutionEntity) execution,
+                    execution.getCurrentActivityId(), assigneeUserId.toString());
+            if (origins != null) task.setVariableLocal(BpmDispatchSources.TASK_ORIGINS, new java.util.LinkedHashSet<>(origins));
             TaskHelper.changeTaskAssignee(task, String.valueOf(assigneeUserId));
             cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmRestoredOpinion.capture(execution, task);
         }

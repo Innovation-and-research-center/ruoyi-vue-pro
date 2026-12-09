@@ -38,6 +38,10 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 
+import cn.iocoder.yudao.module.bpm.service.task.BpmIndependentDispatchService;
+import cn.iocoder.yudao.framework.web.core.handler.GlobalExceptionHandler;
+import org.flowable.common.engine.api.FlowableOptimisticLockingException;
+import javax.servlet.http.HttpServletRequest;
 import javax.annotation.Resource;
 import javax.validation.Valid;
 import java.time.LocalDateTime;
@@ -55,6 +59,17 @@ import static cn.iocoder.yudao.framework.web.core.util.WebFrameworkUtils.getLogi
 @RequestMapping("/bpm/task")
 @Validated
 public class BpmTaskController {
+
+    @Resource
+    private GlobalExceptionHandler globalExceptionHandler;
+
+    @ExceptionHandler(FlowableOptimisticLockingException.class)
+    public CommonResult<?> concurrentTaskUpdate(HttpServletRequest request, FlowableOptimisticLockingException conflict) {
+        if (Boolean.TRUE.equals(request.getAttribute(BpmIndependentDispatchService.REQUEST_ATTRIBUTE))) {
+            return CommonResult.error(409, BpmIndependentDispatchService.CONFLICT_MESSAGE);
+        }
+        return globalExceptionHandler.defaultExceptionHandler(request, conflict);
+    }
 
     @Resource
     private BpmTaskService taskService;

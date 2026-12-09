@@ -1,6 +1,11 @@
 package cn.iocoder.yudao.module.bpm.service.message;
 
 import cn.hutool.core.date.DateUtil;
+import cn.iocoder.yudao.framework.datapermission.core.util.DataPermissionUtils;
+import cn.iocoder.yudao.framework.tenant.core.util.TenantUtils;
+import cn.iocoder.yudao.module.system.api.user.AdminUserApi;
+import cn.iocoder.yudao.module.system.api.user.dto.AdminUserRespDTO;
+import org.springframework.scheduling.annotation.Async;
 import cn.iocoder.yudao.framework.web.config.WebProperties;
 import cn.iocoder.yudao.module.bpm.convert.message.BpmMessageConvert;
 import cn.iocoder.yudao.module.bpm.enums.message.BpmMessageEnum;
@@ -28,6 +33,9 @@ import java.util.Map;
 @Validated
 @Slf4j
 public class BpmMessageServiceImpl implements BpmMessageService {
+
+    @Resource
+    private AdminUserApi adminUserApi;
 
     @Resource
     private SmsSendApi smsSendApi;
@@ -101,6 +109,23 @@ public class BpmMessageServiceImpl implements BpmMessageService {
 
     @Override
     public void sendMessageWhenTaskAssigned(BpmMessageSendWhenTaskCreatedReqDTO reqDTO) {
+        executeSendMessage(reqDTO.getAssigneeUserId(),
+                Boolean.FALSE.equals(reqDTO.getSendSms()) ? null : BpmMessageEnum.TASK_ASSIGNED.getSmsTemplateCode(),
+                BpmMessageEnum.TASK_ASSIGNED_DING.getSmsTemplateCode(), assignmentParams(reqDTO));
+    }
+
+    @Override
+    @Async
+    public void sendSharedTaskSms(Long tenantId, BpmMessageSendWhenTaskCreatedReqDTO reqDTO) {
+        TenantUtils.execute(tenantId, () -> {
+            AdminUserRespDTO starter = DataPermissionUtils.executeIgnore(() -> adminUserApi.getUser(reqDTO.getStartUserId()));
+            if (starter != null) reqDTO.setStartUserNickname(starter.getNickname());
+            executeSendMessage(reqDTO.getAssigneeUserId(), BpmMessageEnum.TASK_ASSIGNED.getSmsTemplateCode(),
+                    null, assignmentParams(reqDTO));
+        });
+    }
+
+    private Map<String, Object> assignmentParams(BpmMessageSendWhenTaskCreatedReqDTO reqDTO) {
         Map<String, Object> templateParams = new HashMap<>();
         templateParams.put("processInstanceName", reqDTO.getProcessInstanceName());
         templateParams.put("taskName", reqDTO.getTaskName());
@@ -108,10 +133,7 @@ public class BpmMessageServiceImpl implements BpmMessageService {
         templateParams.put("detailUrl", getProcessInstanceDetailUrl(reqDTO.getProcessInstanceId()));
         templateParams.put("dueDate", reqDTO.getDueDate() != null
                 ? DateUtil.format(reqDTO.getDueDate(), "yyyy年MM月dd日 HH时mm分") : "");
-        executeSendMessage(reqDTO.getAssigneeUserId(),
-                Boolean.FALSE.equals(reqDTO.getSendSms()) ? null : BpmMessageEnum.TASK_ASSIGNED.getSmsTemplateCode(),
-                BpmMessageEnum.TASK_ASSIGNED_DING.getSmsTemplateCode(), // 需在枚举中补充
-                templateParams);
+        return templateParams;
     }
 
     @Override

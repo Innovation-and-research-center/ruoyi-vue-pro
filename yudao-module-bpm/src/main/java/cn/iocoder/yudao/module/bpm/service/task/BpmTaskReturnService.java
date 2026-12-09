@@ -32,6 +32,7 @@ public class BpmTaskReturnService {
     public static final String RETAINED_PREFIX = "bpm_dispatch_return_retained_";
     public static final String TARGET = "bpm_dispatch_return_target";
     public static final String RETURNED = "bpm_dispatch_returned_count";
+    private static final String MEMBER_SOURCES = "bpm_dispatch_return_member_sources";
     private static final String PATH = "RETURNABLE_TASK_PATH";
     private static final String BATCH = "RETURN_BRANCH_CONTEXT";
     private static final String REGISTER_SOURCE = "DIRECT_REGISTER_SOURCE";
@@ -117,7 +118,10 @@ public class BpmTaskReturnService {
             Object origins = execution.getVariableLocal(BpmDispatchSources.SOURCES);
             Object ids = origins instanceof Map ? ((Map<?, ?>) origins).get(task.getAssignee()) : null;
             boolean directSource = !inspectedDispatchSource && ids instanceof Collection && !((Collection<?>) ids).isEmpty();
-            if (ids instanceof Collection && !((Collection<?>) ids).isEmpty()) inspectedDispatchSource = true;
+            if (directSource) {
+                values.put(MEMBER_SOURCES, new LinkedHashSet<>((Collection<?>) ids));
+                inspectedDispatchSource = true;
+            }
             if (ids instanceof Collection && ((Collection<?>) ids).size() == 1) {
                 HistoricTaskInstance source = historyService.createHistoricTaskInstanceQuery()
                         .taskId(((Collection<?>) ids).iterator().next().toString()).includeTaskLocalVariables().singleResult();
@@ -181,7 +185,12 @@ public class BpmTaskReturnService {
             if (node.equals(task.getTaskDefinitionKey()) || !(model.getFlowElement(node) instanceof UserTask)) continue;
             if (!BpmnModelUtils.isSequentialReachable(model.getFlowElement(task.getTaskDefinitionKey()), model.getFlowElement(node), null)) continue;
             Object batch = batches.get(node);
+            Collection<?> direct = context.get(MEMBER_SOURCES) instanceof Collection
+                    ? (Collection<?>) context.get(MEMBER_SOURCES) : Collections.emptySet();
+            boolean independentSender = BpmnModelUtils.isIndependent(model.getFlowElement(node))
+                    && history.stream().anyMatch(h -> node.equals(h.getTaskDefinitionKey()) && direct.contains(h.getId()));
             List<HistoricTaskInstance> matches = history.stream().filter(h -> node.equals(h.getTaskDefinitionKey())
+                    && (!independentSender || direct.contains(h.getId()))
                     && (registerSources.get(node) == null || registerSources.get(node).equals(h.getId()))
                     && h.getAssignee() != null && BpmTaskStatusEnum.APPROVE.getStatus().equals(h.getTaskLocalVariables().get(BpmnVariableConstants.TASK_VARIABLE_STATUS))
                     && (batch == null || h.getTaskLocalVariables().get(BATCH) instanceof Map
@@ -261,6 +270,7 @@ public class BpmTaskReturnService {
             if (process == null || process.isSuspended() || process.isEnded()) throw exception(TASK_RETURN_INVALID, "流程已结束或挂起");
             process.forceUpdate();
             BpmnModel model = repositoryService.getBpmnModel(task.getProcessDefinitionId());
+            BpmIndependentDispatchService.markRequest(model);
             UserTask registration = initialRegistration(model);
             boolean registrationReturn = registration != null && registration.getId().equals(request.getTargetTaskDefinitionKey());
             if (registrationReturn && flowableTaskService.createTaskQuery().processInstanceId(task.getProcessInstanceId())
@@ -317,6 +327,15 @@ public class BpmTaskReturnService {
             branch.setVariableLocal(BpmDispatchSources.BRANCH, true);
             List<HistoricTaskInstance> opinionSources = histories.stream()
                     .filter(h -> assignee.toString().equals(h.getAssignee())).collect(Collectors.toList());
+            if (BpmnModelUtils.isIndependent(target)) {
+                for (HistoricTaskInstance prior : opinionSources) {
+                    ExecutionEntity original = CommandContextUtil.getExecutionEntityManager().findById(prior.getExecutionId());
+                    if (original != null && original.getParent() != null && original.getParent().isMultiInstanceRoot()) {
+                        original.getParent().forceUpdate();
+                        BpmIndependentDispatchService.withdraw(original.getParent(), prior.getId());
+                    }
+                }
+            }
             if (!registrationReturn && opinionSources.size() == 1)
                 branch.setVariableLocal(BpmRestoredOpinion.KEY, BpmRestoredOpinion.draft(opinionSources.get(0)));
             branch.setVariableLocal(SCOPE, scope);
@@ -369,6 +388,9 @@ public class BpmTaskReturnService {
                 while (matcher.find()) branch.setVariableLocal(matcher.group(), null);
             }
             branch.setVariableLocal(BpmDispatchSources.NEW_MEMBERS, Collections.singletonMap(target.getId(), Collections.singleton(assignee)));
+            if (BpmnModelUtils.independentDelayedTargets(model).contains(target.getId())) {
+                BpmDispatchSources.prepareDefault(runtimeService, branch.getId(), task.getId(), target.getId());
+            }
             branch.setVariableLocal(String.format(BpmnVariableConstants.PROCESS_INSTANCE_VARIABLE_RETURN_FLAG, target.getId()), true);
             BpmTaskSmsPolicy.prepareDefault(runtimeService, branch.getId(), target.getId(), Boolean.TRUE.equals(request.getSendSms()));
             ExecutionEntity entry = CommandContextUtil.getExecutionEntityManager().createChildExecution(branch);

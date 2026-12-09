@@ -982,6 +982,7 @@ public class BpmTaskServiceImpl implements BpmTaskService {
             throw exception(PROCESS_INSTANCE_NOT_EXISTS);
         }
         BpmnModel bpmnModel = modelService.getBpmnModelByDefinitionId(task.getProcessDefinitionId());
+        BpmIndependentDispatchService.markRequest(bpmnModel);
         Map<String, List<Long>> requestedAssignees = CollUtil.isNotEmpty(reqVO.getNextAssignees())
                 ? reqVO.getNextAssignees() : reqVO.getNextNodeAssignees();
         if (requestedAssignees != null && requestedAssignees.keySet().stream().anyMatch(nodeId ->
@@ -1081,6 +1082,13 @@ public class BpmTaskServiceImpl implements BpmTaskService {
             }
         }
 
+        FlowElement approvalNode = bpmnModel.getFlowElement(task.getTaskDefinitionKey());
+        if (BpmnModelUtils.isIndependent(approvalNode)) {
+            approveIndependent(task, reqVO, bpmnModel, (FlowNode) approvalNode, requestedAssignees, restrictedInternal);
+            handleParentTaskIfSign(task.getParentTaskId());
+            return;
+        }
+
         // 3. 准备合并流程变量
         Map<String, Object> processVariables = new HashMap<>();
         if (CollUtil.isNotEmpty(instance.getProcessVariables())) { // 获取历史中流程变量
@@ -1141,6 +1149,7 @@ public class BpmTaskServiceImpl implements BpmTaskService {
         // =================================================================================
         // 【第 3 道防线】：防穿透拦截！如果选的目标人均有任务，安静销毁冗余 Token
         // =================================================================================
+        if (BpmnModelUtils.hasIndependentSource(bpmnModel)) variables.remove("KILL_CURRENT_TOKEN_FLAG");
         if (Boolean.TRUE.equals(variables.get("KILL_CURRENT_TOKEN_FLAG"))) {
             EndEvent endEvent = BpmnModelUtils.getEndEvent(bpmnModel);
             Assert.notNull(endEvent, "流程中未找到结束节点");
@@ -1259,7 +1268,15 @@ public class BpmTaskServiceImpl implements BpmTaskService {
             BpmDispatchSources.recordOptions(managementService, taskService, task.getId(),
                     localVariableExecutionId, (FlowNode) currentFlowElement);
         }
+        Set<String> controlled = BpmnModelUtils.independentDelayedTargets(bpmnModel);
+        for (String target : dispatchTargetIds) {
+            if (controlled.contains(target)) {
+                BpmDispatchSources.prepareDefault(runtimeService, localVariableExecutionId, task.getId(), target);
+                BpmTaskSmsPolicy.mergeDefault(runtimeService, localVariableExecutionId, target, reqVO.getSendSms());
+            }
+        }
         for (FlowNode target : smsTargetNodes) {
+            if (controlled.contains(target.getId())) continue;
             List<Long> requested = nextNodeAssignees == null ? null : nextNodeAssignees.get(target.getId());
             if (CollUtil.isNotEmpty(requested)) {
                 List<Long> recipients = new ArrayList<>(requested);
@@ -1270,6 +1287,9 @@ public class BpmTaskServiceImpl implements BpmTaskService {
                 BpmTaskSmsPolicy.prepare(runtimeService, localVariableExecutionId,
                         Collections.singletonMap(target.getId(), recipients), reqVO.getSendSms());
                 if (dispatchTargetIds.contains(target.getId())) {
+                    if (Boolean.TRUE.equals(reqVO.getSendSms()) && BpmnModelUtils.sharesManualMembers(bpmnModel, target)) {
+                        BpmTaskSmsPolicy.requestSharedReminder(runtimeService, localVariableExecutionId, target.getId(), task.getId());
+                    }
                     BpmDispatchSources.prepare(runtimeService, localVariableExecutionId, task.getId(),
                             Collections.singletonMap(target.getId(), recipients));
                 }
@@ -1368,6 +1388,71 @@ public class BpmTaskServiceImpl implements BpmTaskService {
         // 【加签专属】处理加签任务
         handleParentTaskIfSign(task.getParentTaskId());
     }
+    private void approveIndependent(Task task, BpmTaskApproveReqVO request, BpmnModel model, FlowNode node,
+                                    Map<String, List<Long>> selections, boolean restricted) {
+        String execution = task.getExecutionId();
+        Map<String, Object> submitted = BpmDispatchSources.businessVariables(request.getVariables());
+        submitted.keySet().removeIf(key -> BpmTaskSmsPolicy.isInternal(key) || "KILL_CURRENT_TOKEN_FLAG".equals(key) || key.startsWith("RETURN_")
+                || key.startsWith("nrOf") || key.equals(BpmnVariableConstants.PROCESS_INSTANCE_VARIABLE_LAST_NODE_SELECT_ASSIGNEES)
+                || key.equals(BpmnVariableConstants.PROCESS_INSTANCE_VARIABLE_APPROVE_USER_SELECT_ASSIGNEES)
+                || key.equals(BpmnVariableConstants.PROCESS_INSTANCE_VARIABLE_LAST_UPDATE_TIME));
+        Map<String, Object> routes = new LinkedHashMap<>();
+        java.util.regex.Pattern route = java.util.regex.Pattern.compile("\\b(?:select_node_\\d+|next_node\\d+)\\b");
+        for (SequenceFlow flow : node.getOutgoingFlows()) {
+            if (flow.getConditionExpression() == null) continue;
+            java.util.regex.Matcher match = route.matcher(flow.getConditionExpression());
+            while (match.find()) routes.put(match.group(), submitted.get(match.group()));
+        }
+        String next = BpmnVariableConstants.PROCESS_INSTANCE_VARIABLE_NEXT_NODE;
+        routes.put(next, request.getNextNode() == null ? submitted.get(next) : request.getNextNode());
+        submitted.keySet().removeIf(key -> route.matcher(key).matches() || key.equals(next));
+        runtimeService.setVariables(task.getProcessInstanceId(), submitted);
+        runtimeService.setVariablesLocal(execution, routes);
+        boolean adding = CollUtil.isNotEmpty(request.getAddSignUserIds());
+        Set<String> targets = adding ? Collections.emptySet() : BpmDispatchSources.selectedTargets(managementService, execution, node);
+        if (restricted && !targets.isEmpty()) throw exception(TASK_APPEND_INVALID, "当前内循环办理人不能转出");
+        validateRestoredDispatch(task, model, targets, selections);
+        Map<String, List<Long>> recipients = new LinkedHashMap<>();
+        for (String id : targets) {
+            Integer strategy = parseCandidateStrategy(model.getFlowElement(id));
+            if (ObjUtil.equals(strategy, BpmTaskCandidateStrategyEnum.MANUAL_SELECTED.getStrategy())
+                    || ObjUtil.equals(strategy, BpmTaskCandidateStrategyEnum.APPROVE_USER_SELECT.getStrategy())) {
+                if (selections == null || CollUtil.isEmpty(selections.get(id)))
+                    throw exception(PROCESS_INSTANCE_APPROVE_USER_SELECT_ASSIGNEES_NOT_CONFIG, id);
+                recipients.put(id, selections.get(id));
+            }
+        }
+        Map<String, Object> context = new LinkedHashMap<>();
+        Map<String, String> branchContext = buildReturnBranchContextForApproval(task.getProcessInstanceId(),
+                execution, execution, node.getId());
+        branchContext.put(node.getId(), runtimeService.createExecutionQuery().executionId(execution).singleResult().getParentId());
+        context.put(RETURN_BRANCH_CONTEXT_VARIABLE, branchContext);
+        context.put(RETURNABLE_TASK_PATH_VARIABLE, buildReturnableTaskPathForApproval(task.getProcessInstanceId(),
+                execution, execution, node.getId()));
+        for (String key : Arrays.asList(BpmTaskReturnService.SCOPE, BpmTaskReturnService.RETAINED_ROOTS)) {
+            Object value = runtimeService.getVariable(execution, key);
+            if (value != null) context.put(key, value);
+        }
+        if (adding) {
+            String root = runtimeService.createExecutionQuery().executionId(execution).singleResult().getParentId();
+            Set<Long> retained = BpmTaskReturnService.retainedUsers(runtimeService, task.getProcessInstanceId(), execution, node.getId());
+            if (!Collections.disjoint(request.getAddSignUserIds(), retained))
+                throw exception(TASK_RESTORED_RECIPIENT_DUPLICATE, task.getName());
+            cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmInternalDispatch.add(managementService, runtimeService,
+                    task, root, request.getAddSignUserIds(), request.getSendSms(), context);
+            BpmTaskReturnService.retainAddedMembers(runtimeService, task.getProcessInstanceId(), root, request.getAddSignUserIds());
+        }
+        taskService.setVariablesLocal(task.getId(), context);
+        taskService.setVariableLocal(task.getId(), BpmDispatchSources.OPTIONS, targets);
+        managementService.executeCommand(command -> {
+            BpmIndependentDispatchService.submit(org.flowable.engine.impl.util.CommandContextUtil
+                    .getExecutionEntityManager().findById(execution), model, task, targets, recipients,
+                    request.getSendSms(), context);
+            return null;
+        });
+        taskService.complete(task.getId());
+    }
+
     /** 撤回恢复后不重复派发仍保留的成员；后端校验也防止过期弹窗或直接接口绕过禁选。 */
     void validateRestoredDispatch(Task task, BpmnModel model, Set<String> selectedTargets,
                                   Map<String, List<Long>> selections) {
@@ -1546,7 +1631,10 @@ public class BpmTaskServiceImpl implements BpmTaskService {
                     branchWantedSet.addAll(newAssignees); // 并发合并
                 }
 
-                List<Task> runningTasks = taskService.createTaskQuery()
+                // 人工共享目标保留完整选人和来源，等真正进入目标时，在同一引擎命令内按在办状态合并。
+                boolean shareOnEntry = BpmnModelUtils.sharesManualMembers(bpmnModel, nextFlowNode)
+                        && !BpmnModelUtils.independentDelayedTargets(bpmnModel).contains(nodeId);
+                List<Task> runningTasks = shareOnEntry ? Collections.emptyList() : taskService.createTaskQuery()
                         .processInstanceId(processInstanceId)
                         .taskDefinitionKey(nodeId)
                         .active()
@@ -1570,12 +1658,14 @@ public class BpmTaskServiceImpl implements BpmTaskService {
                             tasksToCreate.add(userId);
                         }
                     }
-                    if (CollUtil.isEmpty(tasksToCreate)) {
-                        throw exception(PROCESS_INSTANCE_APPROVE_USER_SELECT_ASSIGNEES_IS_HAVE, nextFlowNode.getName());
-//                        variables.put("KILL_CURRENT_TOKEN_FLAG", true);
-//                        continue;
+                    if (tasksToCreate.isEmpty()) {
+                        if (!BpmnModelUtils.independentDelayedTargets(bpmnModel).contains(nodeId)) {
+                            throw exception(PROCESS_INSTANCE_APPROVE_USER_SELECT_ASSIGNEES_IS_HAVE, nextFlowNode.getName());
+                        }
+                        finalAssigneeMap.remove(nodeId);
+                    } else {
+                        finalAssigneeMap.put(nodeId, new ArrayList<>(tasksToCreate));
                     }
-                    finalAssigneeMap.put(nodeId, new ArrayList<>(tasksToCreate));
 
                 } else {
                     // ==========================================
@@ -3393,6 +3483,26 @@ public class BpmTaskServiceImpl implements BpmTaskService {
 
         String procInstId = currentTask.getProcessInstanceId();
 
+        HistoricVariableInstance snapshot = historyService.createHistoricVariableInstanceQuery()
+                .taskId(currentTask.getId()).variableName(BpmDispatchSources.TASK_ORIGINS).singleResult();
+        Collection<?> origins = snapshot != null && snapshot.getValue() instanceof Collection
+                ? (Collection<?>) snapshot.getValue() : null;
+        if (origins == null && currentTask.getEndTime() == null && currentTask.getExecutionId() != null) {
+            // 已经在办的旧单据可能只有会签根上的成员来源，没有任务快照。
+            origins = managementService.executeCommand(ctx -> BpmDispatchSources.memberOrigins(
+                    org.flowable.engine.impl.util.CommandContextUtil.getExecutionEntityManager().findById(currentTask.getExecutionId()),
+                    currentTask.getTaskDefinitionKey(), currentTask.getAssignee()));
+        }
+        if (origins != null) {
+            Set<String> ids = origins.stream().map(Object::toString).collect(Collectors.toSet());
+            if (!ids.isEmpty()) {
+                historyService.createHistoricTaskInstanceQuery().processInstanceId(procInstId).taskIds(ids)
+                        .orderByHistoricTaskInstanceEndTime().asc().orderByTaskId().asc()
+                        .list().forEach(source -> nodes.add(convert(source)));
+            }
+            return nodes;
+        }
+
         // 1. 获取流程实例，拿到“真正的”主流程开始节点ID
         HistoricProcessInstance processInstance = historyService.createHistoricProcessInstanceQuery()
                 .processInstanceId(procInstId)
@@ -3485,26 +3595,41 @@ public class BpmTaskServiceImpl implements BpmTaskService {
         List<BpmTaskFlowTaskNodeRespVO> nodes = new ArrayList<>();
 
 
-        // ================= 【核心新增：寻找内循环派发出去的子任务】 =================
-        List<HistoricVariableInstance> targetVars = new ArrayList<>();
-        for (String sourceKey : Arrays.asList("internal_source_task_id",
-                cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmRestoredOpinion.SOURCE_TASK)) {
-            targetVars.addAll(historyService.createHistoricVariableInstanceQuery()
-                    .processInstanceId(currentTask.getProcessInstanceId())
-                    .variableName(sourceKey).variableValueEquals(sourceKey, currentTask.getId()).list());
-        }
-
-        if (CollUtil.isNotEmpty(targetVars)) {
-            Set<String> seen = new HashSet<>();
-            for (HistoricVariableInstance var : targetVars) {
-                if (var.getTaskId() == null || !seen.add(var.getTaskId())) continue;
-                HistoricTaskInstance nextTask = historyService.createHistoricTaskInstanceQuery()
-                        .taskId(var.getTaskId()).singleResult();
-                if (nextTask != null) {
-                    nodes.add(convert(nextTask));
-                }
+        String instanceId = currentTask.getProcessInstanceId();
+        String sourceId = currentTask.getId();
+        Set<String> exactTargets = new LinkedHashSet<>();
+        Set<String> trackedTargets = new HashSet<>();
+        for (HistoricVariableInstance snapshot : historyService.createHistoricVariableInstanceQuery()
+                .processInstanceId(instanceId).variableName(BpmDispatchSources.TASK_ORIGINS).list()) {
+            if (snapshot.getTaskId() != null && snapshot.getValue() instanceof Collection) {
+                trackedTargets.add(snapshot.getTaskId());
+                if (((Collection<?>) snapshot.getValue()).contains(sourceId)) exactTargets.add(snapshot.getTaskId());
             }
-            return nodes; // 命中内循环，直接返回！
+        }
+        // 升级前创建的在办任务可能只有会签根上的成员来源。
+        managementService.executeCommand(ctx -> {
+            for (Task active : taskService.createTaskQuery().processInstanceId(instanceId).active().list()) {
+                if (trackedTargets.contains(active.getId()) || active.getExecutionId() == null) continue;
+                Collection<?> origins = BpmDispatchSources.memberOrigins(
+                        org.flowable.engine.impl.util.CommandContextUtil.getExecutionEntityManager().findById(active.getExecutionId()),
+                        active.getTaskDefinitionKey(), active.getAssignee());
+                if (origins == null) continue;
+                trackedTargets.add(active.getId());
+                if (origins.contains(sourceId)) exactTargets.add(active.getId());
+            }
+            return null;
+        });
+        for (String key : Arrays.asList("internal_source_task_id",
+                cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmRestoredOpinion.SOURCE_TASK)) {
+            historyService.createHistoricVariableInstanceQuery().processInstanceId(instanceId).variableName(key)
+                    .variableValueEquals(key,sourceId).list().stream().map(HistoricVariableInstance::getTaskId)
+                    .filter(Objects::nonNull).forEach(exactTargets::add);
+        }
+        if (!exactTargets.isEmpty()) {
+            historyService.createHistoricTaskInstanceQuery().processInstanceId(instanceId).taskIds(exactTargets)
+                    .orderByHistoricTaskInstanceStartTime().asc().orderByTaskId().asc()
+                    .list().forEach(target -> nodes.add(convert(target)));
+            return nodes;
         }
         // 同样只查 userTask，忽略网关和结束节点
         List<HistoricActivityInstance> activities = historyService.createHistoricActivityInstanceQuery()
@@ -3518,14 +3643,14 @@ public class BpmTaskServiceImpl implements BpmTaskService {
 
         // 取最早开始的那个作为基准
         HistoricActivityInstance firstNextNode = activities.get(0);
-        nodes.add(convert(firstNextNode));
+        if (!trackedTargets.contains(firstNextNode.getTaskId())) nodes.add(convert(firstNextNode));
 
         // 处理并行网关分叉 (tolerance: 1000ms)
         long baselineTime = firstNextNode.getStartTime().getTime();
         for (int i = 1; i < activities.size(); i++) {
             HistoricActivityInstance node = activities.get(i);
             if (Math.abs(node.getStartTime().getTime() - baselineTime) < 1000) {
-                nodes.add(convert(node));
+                if (!trackedTargets.contains(node.getTaskId())) nodes.add(convert(node));
             } else {
                 break;
             }

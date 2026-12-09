@@ -16,6 +16,7 @@ import cn.iocoder.yudao.module.bpm.controller.admin.task.vo.task.BpmTaskRespVO;
 import cn.iocoder.yudao.module.bpm.enums.definition.*;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmnModelConstants;
 import com.google.common.collect.Maps;
+import cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmTaskCandidateStrategyEnum;
 import lombok.extern.slf4j.Slf4j;
 import org.flowable.bpmn.converter.BpmnXMLConverter;
 import org.flowable.bpmn.model.*;
@@ -42,6 +43,87 @@ import static org.flowable.bpmn.constants.BpmnXMLConstants.FLOWABLE_EXTENSIONS_P
  */
 @Slf4j
 public class BpmnModelUtils {
+
+    public static boolean isIndependent(FlowElement element) {
+        return "independent".equals(BpmRegisterTaskUtils.getProperty(element, "dispatch_mode"));
+    }
+
+    /** 主流程中的人工选人会签可按在办成员共享；冗余执行流只进入普通结束事件。 */
+    public static boolean sharesManualMembers(BpmnModel model, FlowElement element) {
+        if (!(element instanceof UserTask) || element.getParentContainer() != model.getMainProcess()
+                || ((UserTask) element).getLoopCharacteristics() == null
+                || ((UserTask) element).getLoopCharacteristics().isSequential()
+                || !Objects.equals(parseCandidateStrategy(element), BpmTaskCandidateStrategyEnum.MANUAL_SELECTED.getStrategy())) {
+            return false;
+        }
+        List<EndEvent> ends = model.getMainProcess().findFlowElementsOfType(EndEvent.class, false);
+        return ends.size() == 1 && ends.get(0).getEventDefinitions().isEmpty();
+    }
+
+    public static boolean hasIndependentSource(BpmnModel model) {
+        return model != null && model.getMainProcess() != null && model.getMainProcess()
+                .findFlowElementsOfType(UserTask.class, true).stream().anyMatch(BpmnModelUtils::isIndependent);
+    }
+
+    /** 返回定义中的受控延迟目标；按来源校验出线，并拒绝跨来源的分类冲突。 */
+    public static Set<String> independentDelayedTargets(BpmnModel model) {
+        Process process = model.getMainProcess();
+        Set<String> delayed = new LinkedHashSet<>();
+        Set<String> direct = new LinkedHashSet<>();
+        for (FlowElement source : process.findFlowElementsOfType(FlowElement.class, true)) {
+            if (!isIndependent(source)) continue;
+            if (!(source instanceof UserTask) || source.getParentContainer() != process) {
+                throw unsupported(source, "独立源必须是主流程的审批节点");
+            }
+            UserTask task = (UserTask) source;
+            MultiInstanceLoopCharacteristics loop = task.getLoopCharacteristics();
+            if (BpmRegisterTaskUtils.isRegisterTask(task) || loop == null || loop.isSequential() || !requiresAllMembers(loop.getCompletionCondition())) {
+                throw unsupported(source, "独立源必须为全员完成的并行多实例");
+            }
+            List<EndEvent> ends = process.findFlowElementsOfType(EndEvent.class, true);
+            if (ends.size() != 1 || ends.get(0).getParentContainer() != process
+                    || !ends.get(0).getEventDefinitions().isEmpty()) {
+                throw unsupported(source, "主流程必须有唯一普通结束事件");
+            }
+            if (!task.getBoundaryEvents().isEmpty()) throw unsupported(task, "独立源不支持边界事件");
+            if (task.getOutgoingFlows().isEmpty()) throw unsupported(source, "独立源缺少出线");
+            for (SequenceFlow flow : task.getOutgoingFlows()) {
+                FlowElement target = flow.getTargetFlowElement();
+                boolean viaGateway = target instanceof InclusiveGateway;
+                if (viaGateway) {
+                    InclusiveGateway gateway = (InclusiveGateway) target;
+                    if (gateway.getParentContainer() != process || gateway.getOutgoingFlows().size() != 1
+                            || StrUtil.isNotBlank(gateway.getOutgoingFlows().get(0).getConditionExpression())) {
+                        throw unsupported(gateway, "仅支持主流程单出口无条件包容网关");
+                    }
+                    target = gateway.getOutgoingFlows().get(0).getTargetFlowElement();
+                }
+                if (target == ends.get(0)) continue;
+                if (!(target instanceof UserTask) || target.getParentContainer() != process
+                        || ((UserTask) target).getLoopCharacteristics() == null
+                        || BpmRegisterTaskUtils.isRegisterTask(target)) {
+                    throw unsupported(flow, "业务目标必须为主流程多实例审批节点");
+                }
+                (viaGateway ? delayed : direct).add(target.getId());
+            }
+        }
+        if (!Collections.disjoint(direct, delayed)) {
+            throw new IllegalArgumentException("同一业务目标不能同时配置为直连与延迟");
+        }
+        return delayed;
+    }
+
+    private static boolean requiresAllMembers(String expression) {
+        if (StrUtil.isBlank(expression)) return true;
+        String compact = expression.replaceAll("\\s+", "");
+        return compact.equals("${nrOfCompletedInstances>=nrOfInstances}")
+                || compact.equals("${nrOfCompletedInstances==nrOfInstances}")
+                || compact.matches("\\$\\{nrOfCompletedInstances/nrOfInstances>=1(?:\\.0+)?\\}");
+    }
+
+    private static IllegalArgumentException unsupported(FlowElement node, String reason) {
+        return new IllegalArgumentException(reason + "（" + node.getId() + "）");
+    }
 
     // ========== BPMN 修改 + 解析元素相关的方法 ==========
 

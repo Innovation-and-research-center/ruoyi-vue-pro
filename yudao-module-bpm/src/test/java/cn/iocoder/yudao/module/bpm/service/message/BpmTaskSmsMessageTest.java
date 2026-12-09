@@ -19,7 +19,18 @@ class BpmTaskSmsMessageTest {
         check(true, "false", 0);
     }
 
+    @Test
+    void checkedSecondDispatchSendsSmsAgainWithoutAnotherDingMessage() {
+        check(true, "true", 2, true);
+        check(false, "true", 1, true);
+        check(true, "false", 0, true);
+    }
+
     private void check(Boolean selected, String global, int smsCount) {
+        check(selected, global, smsCount, false);
+    }
+
+    private void check(Boolean selected, String global, int smsCount, boolean sharedReminder) {
         BpmMessageServiceImpl service = new BpmMessageServiceImpl();
         SmsSendApi sender = mock(SmsSendApi.class);
         ConfigApi config = mock(ConfigApi.class);
@@ -35,6 +46,10 @@ class BpmTaskSmsMessageTest {
         dto.setAssigneeUserId(1L);
         dto.setSendSms(selected);
         service.sendMessageWhenTaskAssigned(dto);
+        if (sharedReminder) {
+            ReflectionTestUtils.setField(service, "adminUserApi", mock(cn.iocoder.yudao.module.system.api.user.AdminUserApi.class));
+            service.sendSharedTaskSms(1L, dto);
+        }
         verify(sender, times(smsCount)).sendSingleSmsToAdmin(argThat(request ->
                 "task_notice_zs_sms".equals(request.getTemplateCode())));
         verify(sender).sendSingleSmsToAdmin(argThat(request ->

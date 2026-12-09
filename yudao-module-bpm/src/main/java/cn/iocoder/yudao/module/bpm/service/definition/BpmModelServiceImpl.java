@@ -268,6 +268,11 @@ public class BpmModelServiceImpl implements BpmModelService {
         if (bpmnModel == null) {
             throw exception(MODEL_NOT_EXISTS);
         }
+        try {
+            BpmnModelUtils.independentDelayedTargets(bpmnModel);
+        } catch (IllegalArgumentException invalid) {
+            throw cn.iocoder.yudao.framework.common.exception.util.ServiceExceptionUtil.invalidParamException("{}", invalid.getMessage());
+        }
         // 1. 没有 StartEvent
         StartEvent startEvent = BpmnModelUtils.getStartEvent(bpmnModel);
         if (startEvent == null) {

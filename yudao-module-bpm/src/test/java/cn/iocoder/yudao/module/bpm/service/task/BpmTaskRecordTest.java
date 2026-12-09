@@ -94,7 +94,8 @@ class BpmTaskRecordTest {
         when(variables.list()).thenReturn(Collections.singletonList(variable));
         when(variable.getTaskId()).thenReturn("restored");
         when(history.createHistoricTaskInstanceQuery()).thenReturn(query);
-        doReturn(task("restored", 1)).when(query).singleResult();
+        doReturn(Collections.singletonList(task("restored", 1))).when(query).list();
+        ReflectionTestUtils.setField(service, "managementService", mock(org.flowable.engine.ManagementService.class));
         ReflectionTestUtils.setField(service, "historyService", history);
         List<BpmTaskFlowTaskNodeRespVO> nodes = ReflectionTestUtils.invokeMethod(service, "findNextNodes", task("source", 2));
         assertEquals(1, nodes.size());

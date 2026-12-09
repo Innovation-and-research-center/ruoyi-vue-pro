@@ -11,6 +11,18 @@ import java.util.*;
 /** 来源关联按目标成员传递，在目标实例初始化时消费；不以节点名或时间推测来源。 */
 public final class BpmDispatchSources {
     public static final String SOURCES = "bpm_dispatch_sources";
+    /** 按具体任务保存转入来源，供多实例根销毁后的历史查询。 */
+    public static final String TASK_ORIGINS = "bpm_dispatch_task_origins";
+
+    public static Collection<?> memberOrigins(org.flowable.engine.impl.persistence.entity.ExecutionEntity child,
+                                               String node, String assignee) {
+        if (child == null || child.getParent() == null || !child.getParent().isMultiInstanceRoot()
+                || !Objects.equals(node, child.getParent().getActivityId())) return null;
+        Object members = child.getParent().getVariableLocal(SOURCES);
+        Object ids = members instanceof Map ? ((Map<?, ?>) members).get(assignee) : null;
+        return ids instanceof Collection ? (Collection<?>) ids : null;
+    }
+
     public static final String OPTIONS = "bpm_dispatch_options";
     public static final String BRANCH = "bpm_dispatch_branch";
     public static final String NEW_MEMBERS = "bpm_dispatch_new_members";
@@ -154,6 +166,9 @@ public final class BpmDispatchSources {
             }
         }
         if (selected.isEmpty() && fallback != null) selected.add(fallback);
+        if (selected.isEmpty() && !appendOptions && BpmnModelUtils.isIndependent(node)) {
+            throw cn.iocoder.yudao.framework.common.exception.util.ServiceExceptionUtil.invalidParamException("本次审批没有匹配的出线路径");
+        }
         for (SequenceFlow flow : selected) {
             FlowElement target = flow.getTargetFlowElement();
             if (target instanceof UserTask) result.add(target.getId());
@@ -255,6 +270,10 @@ public final class BpmDispatchSources {
     }
 
     public static void capture(DelegateExecution execution, Collection<Long> users) {
+        capture(execution, users, true);
+    }
+
+    public static void capture(DelegateExecution execution, Collection<Long> users, boolean record) {
         Map<String, Set<String>> members = new LinkedHashMap<>();
         String defaultKey = key(execution.getCurrentActivityId(), "*");
         Object defaults = execution.getVariable(defaultKey);
@@ -269,6 +288,16 @@ public final class BpmDispatchSources {
             }
         }
         execution.removeVariable(defaultKey);
+        execution.setVariableLocal(SOURCES, members);
+        if (record) recordCaptured(execution, users);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void recordCaptured(DelegateExecution execution, Collection<Long> users) {
+        Map<String, Set<String>> members = new LinkedHashMap<>((Map<String, Set<String>>) execution.getVariableLocal(SOURCES));
+        Set<String> retained = new HashSet<>();
+        users.forEach(user -> retained.add(String.valueOf(user)));
+        members.keySet().retainAll(retained);
         execution.setVariableLocal(SOURCES, members);
         members.forEach((user, sources) -> sources.forEach(source -> {
             if (!"null".equals(user)) remember(execution, source, execution.getCurrentActivityId(),

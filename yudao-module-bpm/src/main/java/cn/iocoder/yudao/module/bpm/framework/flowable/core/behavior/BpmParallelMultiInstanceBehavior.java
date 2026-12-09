@@ -1,11 +1,11 @@
 package cn.iocoder.yudao.module.bpm.framework.flowable.core.behavior;
 
+import cn.iocoder.yudao.module.bpm.service.message.BpmMessageService;
 import cn.hutool.core.collection.CollUtil;
 import cn.iocoder.yudao.framework.common.util.collection.SetUtils;
 import cn.iocoder.yudao.module.bpm.enums.definition.BpmChildProcessMultiInstanceSourceTypeEnum;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.candidate.BpmTaskCandidateInvoker;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmRegisterTaskUtils;
-import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmTaskSmsPolicy;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmDispatchSources;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmnModelUtils;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.FlowableUtils;
@@ -18,6 +18,11 @@ import org.flowable.engine.delegate.DelegateExecution;
 import org.flowable.engine.impl.bpmn.behavior.AbstractBpmnActivityBehavior;
 import org.flowable.engine.impl.bpmn.behavior.ParallelMultiInstanceBehavior;
 
+import cn.iocoder.yudao.module.bpm.service.task.BpmIndependentDispatchService;
+import org.flowable.bpmn.model.BpmnModel;
+import org.flowable.engine.impl.util.ProcessDefinitionUtil;
+import org.flowable.engine.impl.util.CommandContextUtil;
+import org.flowable.engine.impl.persistence.entity.ExecutionEntity;
 import java.util.List;
 import java.util.Set;
 
@@ -33,6 +38,7 @@ import java.util.Set;
 public class BpmParallelMultiInstanceBehavior extends ParallelMultiInstanceBehavior {
 
     private BpmTaskCandidateInvoker taskCandidateInvoker;
+    private BpmMessageService messageService;
 
     public BpmParallelMultiInstanceBehavior(Activity activity,
                                             AbstractBpmnActivityBehavior innerActivityBehavior) {
@@ -53,6 +59,14 @@ public class BpmParallelMultiInstanceBehavior extends ParallelMultiInstanceBehav
     protected int resolveNrOfInstances(DelegateExecution execution) {
         // 情况一：UserTask 节点
         if (execution.getCurrentFlowElement() instanceof UserTask) {
+            if (!execution.isMultiInstanceRoot()) {
+                ExecutionEntity root = ((ExecutionEntity) execution).getParent();
+                if (root != null && Boolean.TRUE.equals(root.getVariableLocal(BpmIndependentDispatchService.TRACKED))) {
+                    root.forceUpdate();
+                    CommandContextUtil.getExecutionEntityManager().findById(root.getProcessInstanceId()).forceUpdate();
+                    return ((Number) root.getVariableLocal(NUMBER_OF_INSTANCES)).intValue();
+                }
+            }
             if (BpmRegisterTaskUtils.isRegisterTask(execution)) {
                 return 1;
             }
@@ -66,6 +80,12 @@ public class BpmParallelMultiInstanceBehavior extends ParallelMultiInstanceBehav
             // 第二步，获取任务的所有处理人
             @SuppressWarnings("unchecked")
             Set<Long> assigneeUserIds = BpmDispatchSources.takeNewMembers(execution);
+            boolean delayed = execution.isMultiInstanceRoot() && BpmnModelUtils.independentDelayedTargets(
+                    ProcessDefinitionUtil.getBpmnModel(execution.getProcessDefinitionId())).contains(activity.getId());
+            if (delayed) {
+                Set<Long> activeMembers = BpmIndependentDispatchService.activeRoundMembers((ExecutionEntity) execution);
+                if (!activeMembers.isEmpty()) assigneeUserIds = activeMembers;
+            }
             if (assigneeUserIds == null && !Boolean.TRUE.equals(execution.getVariable(BpmDispatchSources.BRANCH))) {
                 assigneeUserIds = (Set<Long>) execution.getVariable(super.collectionVariable, Set.class);
             }
@@ -80,9 +100,7 @@ public class BpmParallelMultiInstanceBehavior extends ParallelMultiInstanceBehav
                 execution.setVariableLocal(super.collectionVariable, assigneeUserIds);
             }
             execution.setVariableLocal(super.collectionVariable, assigneeUserIds);
-            BpmTaskSmsPolicy.captureMembers(execution, assigneeUserIds);
-            BpmDispatchSources.capture(execution, assigneeUserIds);
-            return assigneeUserIds.size();
+            return BpmIndependentDispatchService.captureMembers(execution, assigneeUserIds, delayed, super.collectionVariable, messageService);
         }
 
         // 情况二：CallActivity 节点
@@ -108,6 +126,20 @@ public class BpmParallelMultiInstanceBehavior extends ParallelMultiInstanceBehav
             return false; // 内循环交接本身不能使或签通过、取消刚派出的任务。
         }
         return super.completionConditionSatisfied(execution);
+    }
+
+    @Override
+    protected void cleanupMiRoot(DelegateExecution execution) {
+        ExecutionEntity root = (ExecutionEntity) getMultiInstanceRootExecution(execution);
+        if (!BpmnModelUtils.isIndependent(activity)
+                && !Boolean.TRUE.equals(root.getVariableLocal(BpmIndependentDispatchService.SUPPRESSED))) {
+            super.cleanupMiRoot(execution);
+            return;
+        }
+        BpmnModel model = ProcessDefinitionUtil.getBpmnModel(root.getProcessDefinitionId());
+        if (BpmnModelUtils.isIndependent(activity)) BpmIndependentDispatchService.finish(root, model);
+        if (hasVariableAggregationDefinitions(execution)) aggregateVariablesOfAllInstances(root);
+        BpmIndependentDispatchService.endBranch(execution, root, model, DELETE_REASON_END);
     }
 
     /** 撤回不计为通过；仅在服务已确认剩余已办满足条件后结束会签。 */

@@ -1,5 +1,6 @@
 package cn.iocoder.yudao.module.bpm.framework.flowable.core.behavior;
 
+import cn.iocoder.yudao.module.bpm.service.message.BpmMessageService;
 import cn.hutool.core.collection.CollUtil;
 import cn.iocoder.yudao.framework.common.util.collection.SetUtils;
 import cn.iocoder.yudao.module.bpm.enums.definition.BpmChildProcessMultiInstanceSourceTypeEnum;
@@ -15,6 +16,9 @@ import org.flowable.engine.delegate.DelegateExecution;
 import org.flowable.engine.impl.bpmn.behavior.AbstractBpmnActivityBehavior;
 import org.flowable.engine.impl.bpmn.behavior.SequentialMultiInstanceBehavior;
 import org.flowable.engine.impl.persistence.entity.ExecutionEntity;
+import org.flowable.engine.impl.util.ProcessDefinitionUtil;
+import org.flowable.engine.impl.util.CommandContextUtil;
+import cn.iocoder.yudao.module.bpm.service.task.BpmIndependentDispatchService;
 
 import java.util.List;
 import java.util.Set;
@@ -30,6 +34,7 @@ import java.util.Set;
 public class BpmSequentialMultiInstanceBehavior extends SequentialMultiInstanceBehavior {
 
     private BpmTaskCandidateInvoker taskCandidateInvoker;
+    private BpmMessageService messageService;
 
     public BpmSequentialMultiInstanceBehavior(Activity activity, AbstractBpmnActivityBehavior innerActivityBehavior) {
         super(activity, innerActivityBehavior);
@@ -62,6 +67,12 @@ public class BpmSequentialMultiInstanceBehavior extends SequentialMultiInstanceB
             // 不使用 execution.getVariable 原因：目前依次审批任务回退后 collectionVariable 变量没有清理， 如果重新进入该任务不会重新分配审批人
             @SuppressWarnings("unchecked")
             Set<Long> assigneeUserIds = BpmDispatchSources.takeNewMembers(execution);
+            boolean delayed = execution.isMultiInstanceRoot() && BpmnModelUtils.independentDelayedTargets(
+                    ProcessDefinitionUtil.getBpmnModel(execution.getProcessDefinitionId())).contains(activity.getId());
+            if (delayed) {
+                Set<Long> active = BpmIndependentDispatchService.activeRoundMembers((ExecutionEntity) execution);
+                if (!active.isEmpty()) assigneeUserIds = active;
+            }
             if (assigneeUserIds == null) {
                 assigneeUserIds = (Set<Long>) execution.getVariableLocal(super.collectionVariable, Set.class);
             }
@@ -76,9 +87,7 @@ public class BpmSequentialMultiInstanceBehavior extends SequentialMultiInstanceB
                 execution.setVariableLocal(super.collectionVariable, assigneeUserIds);
             }
             execution.setVariableLocal(super.collectionVariable, assigneeUserIds);
-            BpmTaskSmsPolicy.captureMembers(execution, assigneeUserIds);
-            BpmDispatchSources.capture(execution, assigneeUserIds);
-            return assigneeUserIds.size();
+            return BpmIndependentDispatchService.captureMembers(execution, assigneeUserIds, delayed, super.collectionVariable, messageService);
         }
 
         // 情况二：CallActivity 节点
@@ -113,12 +122,27 @@ public class BpmSequentialMultiInstanceBehavior extends SequentialMultiInstanceB
 
     @Override
     public boolean completionConditionSatisfied(org.flowable.engine.delegate.DelegateExecution execution) {
+        if (Boolean.TRUE.equals(execution.getVariableLocal(BpmIndependentDispatchService.TRACKED))) {
+            ((ExecutionEntity) execution).forceUpdate();
+            CommandContextUtil.getExecutionEntityManager().findById(execution.getProcessInstanceId()).forceUpdate();
+        }
         String pending = cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmInternalDispatch.PENDING;
         if (Boolean.TRUE.equals(execution.getVariableLocal(pending))) {
             execution.removeVariableLocal(pending);
             return false; // 内循环交接本身不能使或签通过、取消刚派出的任务。
         }
         return super.completionConditionSatisfied(execution);
+    }
+
+    @Override
+    protected void cleanupMiRoot(DelegateExecution execution) {
+        ExecutionEntity root = (ExecutionEntity) getMultiInstanceRootExecution(execution);
+        if (!Boolean.TRUE.equals(root.getVariableLocal(BpmIndependentDispatchService.SUPPRESSED))) {
+            super.cleanupMiRoot(execution);
+            return;
+        }
+        if (hasVariableAggregationDefinitions(execution)) aggregateVariablesOfAllInstances(root);
+        BpmIndependentDispatchService.endBranch(execution, root, ProcessDefinitionUtil.getBpmnModel(root.getProcessDefinitionId()), DELETE_REASON_END);
     }
 
     /** 撤回不计为通过；仅在服务已确认剩余已办满足条件后结束会签。 */

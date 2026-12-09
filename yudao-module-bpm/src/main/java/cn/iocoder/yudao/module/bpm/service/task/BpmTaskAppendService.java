@@ -46,8 +46,10 @@ public class BpmTaskAppendService {
                 task.getProcessInstanceId(), BpmProcessOperationVersion.KEY))) {
             throw exception(TASK_APPEND_INVALID, "旧流程实例不支持追加");
         }
-        if (!BpmTaskDispatchPolicy.allowsMemberOperations(repositoryService.getBpmnModel(task.getProcessDefinitionId()), task.getTaskDefinitionKey())) {
-            throw exception(TASK_APPEND_INVALID, "只有收文主任拟办节点允许追加");
+        BpmnModel model = repositoryService.getBpmnModel(task.getProcessDefinitionId());
+        BpmIndependentDispatchService.markRequest(model);
+        if (!BpmTaskDispatchPolicy.allowsMemberOperations(model, task.getTaskDefinitionKey())) {
+            throw exception(TASK_APPEND_INVALID, "当前节点不允许已办追加");
         }
         if (runtimeService.createProcessInstanceQuery().processInstanceId(task.getProcessInstanceId()).active().singleResult() == null) {
             throw exception(TASK_APPEND_INVALID, "流程已结束或挂起");
@@ -98,7 +100,7 @@ public class BpmTaskAppendService {
         if (snapshot instanceof Collection) ((Collection<?>) snapshot).forEach(node -> options.add(node.toString()));
         boolean dispatched = !result.isEmpty() || ledger instanceof Map && !((Map<?, ?>) ledger).isEmpty();
         // 明确保存的空范围不能补授权；旧任务至少须存在可靠的真实转出关联。
-        if (dispatched && (!(snapshot instanceof Collection) || !options.isEmpty())) {
+        if (!BpmnModelUtils.isIndependent(model.getFlowElement(source.getTaskDefinitionKey())) && dispatched && (!(snapshot instanceof Collection) || !options.isEmpty())) {
             Object sourceNode = model.getFlowElement(source.getTaskDefinitionKey());
             if (sourceNode instanceof org.flowable.bpmn.model.FlowNode) options.addAll(
                     BpmDispatchSources.optionalManualTargets((org.flowable.bpmn.model.FlowNode) sourceNode));
@@ -281,13 +283,23 @@ public class BpmTaskAppendService {
 
     private void appendOne(Long userId, BpmTaskAppendReqVO req) {
         HistoricTaskInstance source = source(userId, req.getSourceTaskId());
+        BpmnModel model = repositoryService.getBpmnModel(source.getProcessDefinitionId());
+        if (BpmnModelUtils.hasIndependentSource(model)) {
+            managementService.executeCommand(command -> {
+                ExecutionEntity process = CommandContextUtil.getExecutionEntityManager().findById(source.getProcessInstanceId());
+                if (process == null || process.isEnded() || process.isSuspended()) throw exception(TASK_APPEND_INVALID, "流程已结束或挂起");
+                process.forceUpdate();
+                return null;
+            });
+        }
         BpmTaskAppendTargetRespVO target = targets(userId, req.getSourceTaskId()).stream()
                 .filter(item -> item.getExecutionId().equals(req.getTargetExecutionId())).findFirst()
                 .orElseThrow(() -> exception(TASK_APPEND_INVALID, "目标状态已变化或不在原转出范围内，请刷新后重试"));
         Set<Long> requested = new LinkedHashSet<>(req.getUserIds());
         Set<Long> allowed = target.getCandidates().stream().filter(member -> !member.isDisabled()).map(BpmTaskAppendTargetRespVO.Member::getId).collect(Collectors.toSet());
         if (!allowed.containsAll(requested)) throw exception(TASK_APPEND_INVALID, "存在已加入、已完成或不在候选范围内的人员，请刷新后重试");
-        if (target.isNewRound()) {
+        boolean controlled = BpmnModelUtils.independentDelayedTargets(model).contains(target.getNodeId());
+        if (target.isNewRound() || controlled) {
             createRound(source, target, requested, req.getSendSms());
         } else managementService.executeCommand(context -> {
             ExecutionEntity root = CommandContextUtil.getExecutionEntityManager().findById(req.getTargetExecutionId());
@@ -354,35 +366,12 @@ public class BpmTaskAppendService {
             }
             org.flowable.bpmn.model.BpmnModel model = repositoryService.getBpmnModel(source.getProcessDefinitionId());
             UserTask node = (UserTask) model.getFlowElement(target.getNodeId());
-            ExecutionEntity branch = manager.createChildExecution(process);
-            branch.setActive(false); branch.setScope(false);
-            // Flowable 包容网关会检查每个执行流的 activityId。隔离容器停在结束节点，
-            // 不能留空，也不能伪装成仍可到达汇合点的原节点；实际办理路径由其子执行流承担。
-            org.flowable.bpmn.model.EndEvent end = BpmnModelUtils.getEndEvent(model);
-            if (end == null) throw exception(TASK_APPEND_INVALID, "模型缺少结束节点，无法创建独立追加分支");
-            branch.setCurrentFlowElement(end);
-            branch.setVariableLocal(BpmDispatchSources.BRANCH, true);
-            for (String key : Arrays.asList("RETURN_BRANCH_CONTEXT", "RETURNABLE_TASK_PATH", BpmTaskReturnService.SCOPE, BpmTaskReturnService.RETAINED_ROOTS)) {
-                Object value = source.getTaskLocalVariables().get(key);
-                if (value instanceof Map) branch.setVariableLocal(key, new LinkedHashMap<>((Map<?, ?>) value));
-                else if (value instanceof Collection) branch.setVariableLocal(key, new ArrayList<>((Collection<?>) value));
+            // 旧定义的异步追加在引擎初始化目标前也需要立即可查的账本。
+            if (!BpmnModelUtils.hasIndependentSource(model)) {
+                BpmDispatchSources.remember(process, source.getId(), node.getId(), requested);
             }
-            branch.setVariableLocal(BpmnVariableConstants.PROCESS_INSTANCE_VARIABLE_LAST_NODE_SELECT_ASSIGNEES, new LinkedHashMap<>());
-            branch.setVariableLocal(BpmnVariableConstants.PROCESS_INSTANCE_VARIABLE_LAST_UPDATE_TIME, new LinkedHashMap<>());
-            // 仅遮蔽人工路由变量，不拷贝旧任务的业务表单、返回路径、短信或会签计数。
-            java.util.regex.Pattern routeKey = java.util.regex.Pattern.compile("\\b(?:select_node_\\d+|next_node\\d+)\\b");
-            for (org.flowable.bpmn.model.SequenceFlow flow : model.getMainProcess().findFlowElementsOfType(org.flowable.bpmn.model.SequenceFlow.class, true)) {
-                if (flow.getConditionExpression() == null) continue;
-                java.util.regex.Matcher matcher = routeKey.matcher(flow.getConditionExpression());
-                while (matcher.find()) branch.setVariableLocal(matcher.group(), null);
-            }
-            branch.setVariableLocal(BpmDispatchSources.NEW_MEMBERS, Collections.singletonMap(node.getId(), requested));
-            BpmTaskSmsPolicy.prepare(runtimeService, branch.getId(), Collections.singletonMap(node.getId(), requested), sendSms);
-            BpmDispatchSources.prepare(runtimeService, branch.getId(), source.getId(), Collections.singletonMap(node.getId(), requested));
-            BpmDispatchSources.remember(branch, source.getId(), node.getId(), requested);
-            ExecutionEntity entry = manager.createChildExecution(branch);
-            entry.setCurrentFlowElement(node);
-            CommandContextUtil.getAgenda(context).planContinueProcessOperation(entry);
+            BpmIndependentBranch.create(runtimeService, process, model, node, requested,
+                    Collections.singletonMap(source.getId(), source.getTaskLocalVariables()), sendSms, false);
             return null;
         });
     }
