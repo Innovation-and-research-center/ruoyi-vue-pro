@@ -46,6 +46,7 @@ import java.util.stream.Collectors;
 
 import static cn.iocoder.yudao.framework.common.exception.util.ServiceExceptionUtil.exception;
 import static cn.iocoder.yudao.module.bpm.enums.ErrorCodeConstants.PROCESS_INSTANCE_NOT_EXISTS;
+import static cn.iocoder.yudao.framework.common.exception.util.ServiceExceptionUtil.invalidParamException;
 
 @Service
 @Validated
@@ -136,8 +137,8 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
 
     // ==================== 任务定义 Key → 分类 映射（参照手机端 ZGJOA-mobile）====================
 
-    private enum CommentCategory {
-        NIBAN, PISHI, DEPT_HEAD, OFFICE, DEPT_VICE_LEADER, VICE_LEADER, MAIN_LEADER, LEADER_OPINION, REVIEWER
+    enum CommentCategory {
+        NIBAN, PISHI, DEPT_HEAD, OFFICE, DEPT_VICE_LEADER, VICE_LEADER, MAIN_LEADER, LEADER_OPINION, REVIEWER, OTHER
     }
 
     /** 流程 Key → (taskDefinitionKey → 分类) */
@@ -182,9 +183,59 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
 
     @Override
     public byte[] generateWord(String processInstanceId) throws Exception {
-        Document doc =
+        return saveWord(fillDocument(processInstanceId));
+    }
 
-                fillDocument(processInstanceId);
+    @Override
+    public byte[] generateHistoryWord(Map<String, Object> detail) throws Exception {
+        if (detail == null || !(detail.get("processInstance") instanceof Map)) {
+            throw exception(PROCESS_INSTANCE_NOT_EXISTS);
+        }
+        Map<?, ?> process = (Map<?, ?>) detail.get("processInstance");
+        if (!(detail.get("business") instanceof Map)) {
+            throw invalidParamException("历史流程缺少关联业务单据");
+        }
+        Map<?, ?> business = (Map<?, ?>) detail.get("business");
+        String type = HistoryWordOpinions.text(business, "type");
+        String key = HistoryWordOpinions.templateKey(type);
+        String businessId = HistoryWordOpinions.text(business, "id");
+        String processId = HistoryWordOpinions.text(process, "proinstId");
+        BpmProcessPrintDataHandler handler = processPrintDataFactory.getHandler(key);
+        if (handler == null || businessId.isEmpty()) {
+            throw invalidParamException("历史流程缺少可打印的业务单据");
+        }
+        Map<String, Object> fields = handler.getPrintData(processId, businessId);
+        if (fields == null || fields.isEmpty()) {
+            throw invalidParamException("历史业务单据不存在");
+        }
+        fields = new LinkedHashMap<>(fields);
+        processDictFields(fields);
+        String startUser = HistoryWordOpinions.text(process, "startUserName");
+        String department = HistoryWordOpinions.text(fields, "applyDeptName", "deptment", "deptName");
+        if ("oa_out".equals(key) && HistoryWordOpinions.text(fields, "userName").isEmpty()) {
+            fields.put("userName", startUser);
+        }
+        if ("conference_report".equals(key)) {
+            fields.put("content", HistoryWordOpinions.plainText(fields.get("content")));
+        }
+        fields.put("files", HistoryWordOpinions.attachmentNames(detail.get("attachments")));
+
+        Document doc = loadTemplate(key);
+        DocumentBuilder builder = new DocumentBuilder(doc);
+        fillProcessInstanceInfo(builder, HistoryWordOpinions.text(process, "name"), processId,
+                startUser, department, HistoryWordOpinions.date(process.get("startTime")),
+                HistoryWordOpinions.date(process.get("endTime")));
+        fillBusinessData(builder, fields, key);
+        Map<CommentCategory, List<PdfCommentInfo>> groups = emptyOpinionGroups();
+        HistoryWordOpinions.collect(type, detail, groups);
+        // 两类归档意见共用模板的“审批意见”行，一起写入以保留每一条签署。
+        List<PdfCommentInfo> approvals = new ArrayList<>(groups.get(CommentCategory.REVIEWER));
+        approvals.addAll(groups.get(CommentCategory.OTHER));
+        fillOpinionGroups(builder, doc, groups, approvals);
+        return saveWord(finishDocument(doc, key));
+    }
+
+    private byte[] saveWord(Document doc) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         doc.save(out, SaveFormat.DOCX);
         return out.toByteArray();
@@ -242,33 +293,36 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
         // 字典字段转换（如紧急程度 dict value → label）
         processDictFields(businessData);
 
-        String templatePath = TEMPLATE_MAP.get(processDefinitionKey);
-        if (templatePath == null) {
-            throw new RuntimeException("未找到流程定义 [" + processDefinitionKey + "] 对应的 Word 模板");
-        }
-
-        InputStream templateStream = this.getClass().getClassLoader().getResourceAsStream(templatePath);
-        if (templateStream == null) {
-            throw new RuntimeException("模板文件 " + templatePath + " 不存在");
-        }
-
-        Document doc = new Document(templateStream);
-
-        doc.setWarningCallback(warningInfo -> {
-            if (warningInfo.getWarningType() == com.aspose.words.WarningType.FONT_SUBSTITUTION) {
-                System.out.println("⚠️ 触发字体替换: " + warningInfo.getDescription());
-            }
-        });
-        templateStream.close();
-
+        Document doc = loadTemplate(processDefinitionKey);
         DocumentBuilder builder = new DocumentBuilder(doc);
-
-        fillProcessInstanceInfo(builder, historicProcessInstance, startUser, dept);
-        if (businessData == null) {
-            businessData = new HashMap<>();
-        }
-        fillBusinessData(builder, businessData, processDefinitionKey);
+        fillProcessInstanceInfo(builder, historicProcessInstance.getName(), historicProcessInstance.getId(),
+                startUser.getNickname(), dept.getName(), historicProcessInstance.getStartTime(),
+                historicProcessInstance.getEndTime());
+        fillBusinessData(builder, businessData == null ? Collections.emptyMap() : businessData, processDefinitionKey);
         fillApprovalComments(builder, doc, printData, processDefinitionKey);
+        return finishDocument(doc, processDefinitionKey);
+    }
+
+    private Document loadTemplate(String key) throws Exception {
+        String templatePath = TEMPLATE_MAP.get(key);
+        if (templatePath == null) {
+            throw new RuntimeException("未找到流程定义 [" + key + "] 对应的 Word 模板");
+        }
+        try (InputStream input = getClass().getClassLoader().getResourceAsStream(templatePath)) {
+            if (input == null) {
+                throw new RuntimeException("模板文件 " + templatePath + " 不存在");
+            }
+            Document doc = new Document(input);
+            doc.setWarningCallback(warningInfo -> {
+                if (warningInfo.getWarningType() == com.aspose.words.WarningType.FONT_SUBSTITUTION) {
+                    System.out.println("⚠️ 触发字体替换: " + warningInfo.getDescription());
+                }
+            });
+            return doc;
+        }
+    }
+
+    private Document finishDocument(Document doc, String processDefinitionKey) throws Exception {
         if ("receice_doc_v2_copy_copy".equals(processDefinitionKey)) {
             formatReceiveHeader(doc);
         }
@@ -372,24 +426,20 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
 
     // ==================== 模板填充 ====================
 
-    private void fillProcessInstanceInfo(DocumentBuilder builder,
-                                          HistoricProcessInstance processInstance,
-                                          AdminUserRespDTO startUser,
-                                          DeptRespDTO dept) throws Exception {
-        replaceBookmarkText(builder, "流程名称", processInstance.getName());
-        replaceBookmarkText(builder, "流程编号", processInstance.getId());
-        replaceBookmarkText(builder, "发起人", startUser.getNickname());
-        replaceBookmarkText(builder, "发起部门", dept.getName());
-        if (processInstance.getStartTime() != null) {
-            replaceBookmarkText(builder, "发起时间",
-                    cn.hutool.core.date.DateUtil.format(processInstance.getStartTime(), DATE_FORMAT));
+    private void fillProcessInstanceInfo(DocumentBuilder builder, String name, String id, String startUser,
+                                         String department, Date startTime, Date endTime) throws Exception {
+        replaceBookmarkText(builder, "流程名称", name);
+        replaceBookmarkText(builder, "流程编号", id);
+        replaceBookmarkText(builder, "发起人", startUser);
+        replaceBookmarkText(builder, "发起部门", department);
+        if (startTime != null) {
+            replaceBookmarkText(builder, "发起时间", cn.hutool.core.date.DateUtil.format(startTime, DATE_FORMAT));
         }
-        if (processInstance.getEndTime() != null) {
-            replaceBookmarkText(builder, "结束时间",
-                    cn.hutool.core.date.DateUtil.format(processInstance.getEndTime(), DATE_FORMAT));
+        if (endTime != null) {
+            replaceBookmarkText(builder, "结束时间", cn.hutool.core.date.DateUtil.format(endTime, DATE_FORMAT));
         }
-        replaceBookmarkText(builder, "sqr", startUser.getNickname());
-        replaceBookmarkText(builder, "szks", dept.getName());
+        replaceBookmarkText(builder, "sqr", startUser);
+        replaceBookmarkText(builder, "szks", department);
     }
 
     private void fillBusinessData(DocumentBuilder builder, Map<String, Object> businessData,
@@ -399,6 +449,10 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
         if (fieldMapping != null) {
             for (Map.Entry<String, String> entry : fieldMapping.entrySet()) {
                 String bookmarkName = entry.getKey();
+                // 新旧收文模板中的日期书签曾分别使用 Rq 和 rq。
+                if ("Rq".equals(bookmarkName) && builder.getDocument().getRange().getBookmarks().get(bookmarkName) == null) {
+                    bookmarkName = "rq";
+                }
                 String fieldName = entry.getValue();
                 Object value = businessData.get(fieldName);
                 String text = "conference_report".equals(processDefinitionKey) && "startDate".equals(fieldName)
@@ -428,17 +482,7 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
 
         Map<String, CommentCategory> keyMapping = TASK_KEY_MAPPING.get(processDefinitionKey);
 
-        // 分类
-        List<PdfCommentInfo> deptHeadComments = new ArrayList<>();
-        List<PdfCommentInfo> deptViceLeaderComments = new ArrayList<>();
-        List<PdfCommentInfo> viceLeaderComments = new ArrayList<>();
-        List<PdfCommentInfo> mainLeaderComments = new ArrayList<>();
-        List<PdfCommentInfo> leaderOpinionComments = new ArrayList<>();
-        List<PdfCommentInfo> readerComments = new ArrayList<>();
-        List<PdfCommentInfo> officeComments = new ArrayList<>();
-        List<PdfCommentInfo> otherComments = new ArrayList<>();
-        PdfCommentInfo nibanComment = null;
-        PdfCommentInfo pishiComment = null;
+        Map<CommentCategory, List<PdfCommentInfo>> groups = emptyOpinionGroups();
 
         for (BpmProcessPrintDataRespVO.Task task : taskList) {
             // 办公室备案只记录流程办理，不填写审批单意见。
@@ -460,48 +504,59 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
                     ? keyMapping.get(task.getTaskDefinitionKey()) : null;
 
             if (category != null) {
-                switch (category) {
-                    case NIBAN: nibanComment = info; break;
-                    case PISHI: pishiComment = info; break;
-                    case DEPT_HEAD: deptHeadComments.add(info); break;
-                    case DEPT_VICE_LEADER: deptViceLeaderComments.add(info); break;
-                    case VICE_LEADER: viceLeaderComments.add(info); break;
-                    case MAIN_LEADER: mainLeaderComments.add(info); break;
-                    case LEADER_OPINION: leaderOpinionComments.add(info); break;
-                    case REVIEWER: readerComments.add(info); break;
-                    case OFFICE: officeComments.add(info); break;
+                List<PdfCommentInfo> opinions = groups.get(category);
+                if (category == CommentCategory.NIBAN || category == CommentCategory.PISHI) {
+                    opinions.clear(); // 当前流程的单签栏保留最后一次对应任务的签署
                 }
+                opinions.add(info);
             } else {
-                // 兜底：按 taskName 匹配
-                String taskName = StrUtil.blankToDefault(task.getName(), "");
-                if (taskName.contains("拟办") || taskName.equals("主任拟办")) {
-                    if (nibanComment == null) nibanComment = info;
-                } else if (taskName.contains("批示")) {
-                    if (pishiComment == null) pishiComment = info;
-                } else if (taskName.contains("办公室")) {
-                    officeComments.add(info);
-                } else if (taskName.contains("科室") && taskName.contains("负责人")) {
-                    deptHeadComments.add(info);
-                } else if (taskName.contains("分管领导") || taskName.contains("局领导") || taskName.contains("副局长")) {
-                    viceLeaderComments.add(info);
-                } else if (taskName.contains("主要领导") || taskName.contains("局长")) {
-                    mainLeaderComments.add(info);
-                } else if (taskName.contains("领导意见")) {
-                    leaderOpinionComments.add(info);
-                } else if (taskName.contains("全局阅") || taskName.contains("主办") || taskName.contains("协办")) {
-                    readerComments.add(info);
-                } else {
-                    otherComments.add(info);
+                String name = StrUtil.blankToDefault(task.getName(), "");
+                category = classifyTaskName(name);
+                List<PdfCommentInfo> opinions = groups.get(category);
+                if ((category != CommentCategory.NIBAN && category != CommentCategory.PISHI) || opinions.isEmpty()) {
+                    opinions.add(info);
                 }
             }
         }
+        fillOpinionGroups(builder, doc, groups, groups.get(CommentCategory.REVIEWER));
+        List<PdfCommentInfo> otherComments = groups.get(CommentCategory.OTHER);
+        if (!otherComments.isEmpty()) {
+            fillDynamicTableRows(builder, doc, "审批意见", "审批人", "审批日期", otherComments);
+        }
+    }
 
-        // ---------- 填充书签 ----------
-        writeSingleComment(builder, "拟办意见", "Nbr", "nbrq", nibanComment);
-        writeSingleComment(builder, "批示意见", "blr", "blrq", pishiComment);
+    private static CommentCategory classifyTaskName(String name) {
+        if (name.contains("拟办")) return CommentCategory.NIBAN;
+        if (name.contains("批示")) return CommentCategory.PISHI;
+        if (name.contains("办公室")) return CommentCategory.OFFICE;
+        if (name.contains("科室") && name.contains("负责人")) return CommentCategory.DEPT_HEAD;
+        if (name.contains("分管领导") || name.contains("局领导") || name.contains("副局长")) return CommentCategory.VICE_LEADER;
+        if (name.contains("主要领导") || name.contains("局长")) return CommentCategory.MAIN_LEADER;
+        if (name.contains("领导意见")) return CommentCategory.LEADER_OPINION;
+        if (name.contains("全局阅") || name.contains("主办") || name.contains("协办")) return CommentCategory.REVIEWER;
+        return CommentCategory.OTHER;
+    }
 
-        // 科室分管领导合并到分管领导
-        viceLeaderComments.addAll(0, deptViceLeaderComments);
+    private Map<CommentCategory, List<PdfCommentInfo>> emptyOpinionGroups() {
+        Map<CommentCategory, List<PdfCommentInfo>> groups = new EnumMap<>(CommentCategory.class);
+        for (CommentCategory category : CommentCategory.values()) {
+            groups.put(category, new ArrayList<>());
+        }
+        return groups;
+    }
+
+    private void fillOpinionGroups(DocumentBuilder builder, Document doc,
+                                   Map<CommentCategory, List<PdfCommentInfo>> groups,
+                                   List<PdfCommentInfo> approvals) throws Exception {
+        writeIndependentSignatures(builder, "拟办意见", "Nbr", "nbrq", groups.get(CommentCategory.NIBAN));
+        writeIndependentSignatures(builder, "批示意见", "blr", "blrq", groups.get(CommentCategory.PISHI));
+        List<PdfCommentInfo> viceLeaderComments = new ArrayList<>(groups.get(CommentCategory.DEPT_VICE_LEADER));
+        viceLeaderComments.addAll(groups.get(CommentCategory.VICE_LEADER));
+        List<PdfCommentInfo> deptHeadComments = groups.get(CommentCategory.DEPT_HEAD);
+        List<PdfCommentInfo> officeComments = groups.get(CommentCategory.OFFICE);
+        List<PdfCommentInfo> mainLeaderComments = groups.get(CommentCategory.MAIN_LEADER);
+        List<PdfCommentInfo> readerComments = groups.get(CommentCategory.REVIEWER);
+        List<PdfCommentInfo> leaderOpinionComments = groups.get(CommentCategory.LEADER_OPINION);
 
         // ====== 独立书签（_detail/_user/_date 或 _idea/_user/_date 在不同行，用 writeSingleComment） ======
         writeSingleFromList(builder, "ksfzr_idea", "ksfzr_user", "ksfzr_date", deptHeadComments);
@@ -516,11 +571,7 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
         fillDynamicTableRows(builder, doc, "分管领导意见", "分管领导", "分管领导日期", viceLeaderComments);
         fillDynamicTableRows(builder, doc, "ldzyj", "ldyj", "ldrq", leaderOpinionComments);
         fillDynamicTableRows(builder, doc, "ybzyj", "ybz", "ybzrq", readerComments);
-        fillDynamicTableRows(builder, doc, "审批意见", "审批人", "审批日期", readerComments);
-
-        if (!otherComments.isEmpty()) {
-            fillDynamicTableRows(builder, doc, "审批意见", "审批人", "审批日期", otherComments);
-        }
+        fillDynamicTableRows(builder, doc, "审批意见", "审批人", "审批日期", approvals);
     }
 
     /** 同行书签逐条扩展；独立签名区有多条意见时，每条意见附带对应签名和日期。 */
@@ -537,20 +588,30 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
                 && row == user.getBookmarkStart().getAncestor(NodeType.ROW)
                 && row == date.getBookmarkStart().getAncestor(NodeType.ROW)) {
             fillDynamicTableRows(builder, doc, detailBm, userBm, dateBm, comments);
-        } else if (CollUtil.isEmpty(comments) || comments.size() == 1) {
+        } else {
+            writeIndependentSignatures(builder, detailBm, userBm, dateBm, comments);
+        }
+    }
+
+    private void writeIndependentSignatures(DocumentBuilder builder, String detailBm, String userBm, String dateBm,
+                                             List<PdfCommentInfo> comments) throws Exception {
+        if (comments.size() <= 1) {
             writeSingleComment(builder, detailBm, userBm, dateBm,
                     CollUtil.isEmpty(comments) ? null : comments.get(0));
         } else {
-            String text = comments.stream().map(comment ->
-                    StrUtil.blankToDefault(comment.getCommentDetail(), "已阅") + "\n"
-                            + StrUtil.blankToDefault(comment.getUserName(), "") + "  "
-                            + (comment.getCommentDate() == null ? "" :
-                            cn.hutool.core.date.DateUtil.format(comment.getCommentDate(), DATE_FORMAT)))
+            String text = comments.stream().map(this::opinionText)
                     .collect(Collectors.joining("\n\n"));
             replaceBookmarkText(builder, detailBm, text);
             replaceBookmarkText(builder, userBm, "");
             replaceBookmarkText(builder, dateBm, "");
         }
+    }
+
+    private String opinionText(PdfCommentInfo comment) {
+        String date = comment.getCommentDate() == null ? ""
+                : cn.hutool.core.date.DateUtil.format(comment.getCommentDate(), DATE_FORMAT);
+        return (StrUtil.nullToEmpty(comment.getCommentDetail()) + "\n"
+                + StrUtil.nullToEmpty(comment.getUserName()) + "  " + date).trim();
     }
 
     // ==================== Aspose.Words 辅助 ====================

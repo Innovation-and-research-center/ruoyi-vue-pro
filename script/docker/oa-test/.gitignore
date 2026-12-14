@@ -1,0 +1,12 @@
+/.local/
+/backups/
+*.dmp
+*.backup
+*.dump
+*.sql
+*.gz
+*.tar
+*.log
+*.dat
+*.env
+.env*

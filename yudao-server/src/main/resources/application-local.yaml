@@ -272,3 +272,10 @@ justauth:
     type: REDIS
     prefix: 'social_auth_state:' # 缓存前缀，目前只对 Redis 缓存生效，默认 JUSTAUTH::STATE::
     timeout: 24h # 超时时长，目前只对 Redis 缓存生效，默认 3 分钟
+
+--- # 仅在已启用 oa-test 的开发机加载，兼容项目根目录和 yudao-server 两种工作目录
+spring:
+  config:
+    import:
+      - optional:file:../script/docker/oa-test/.local/active.properties
+      - optional:file:./script/docker/oa-test/.local/active.properties

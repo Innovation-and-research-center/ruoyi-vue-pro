@@ -1,0 +1,159 @@
+name: oa-test
+
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  kingbase:
+    <<: *service
+    image: xosdosys/kingbase_arm64:v8r6c9b14@sha256:eee34479cfd55a7292fc84a7464a8302bf55091b2b0dbe48cad0bae1cff82079
+    platform: linux/arm64
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [database]
+    environment:
+      TZ: Asia/Hong_Kong
+    ports:
+      - "127.0.0.1:54322:54321"
+    volumes:
+      - kingbase-data:/home/kingbase/userdata
+      - ./kingbase.sh:/opt/oa-test/kingbase.sh:ro
+      - ./.local/license:/opt/oa-test/license:ro
+    secrets:
+      - kingbase_password
+    entrypoint: ["/bin/bash", "/opt/oa-test/kingbase.sh"]
+    shm_size: 1gb
+    stop_signal: SIGINT
+    stop_grace_period: 2m
+    healthcheck:
+      test: ["CMD", "ksql", "-X", "-U", "kingbase", "-d", "test", "-Atc", "SELECT 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 45s
+
+  redis:
+    <<: *service
+    image: redis:8.4-alpine
+    networks: [database]
+    ports:
+      - "127.0.0.1:6380:6379"
+    volumes:
+      - redis-data:/data
+    secrets:
+      - redis_password
+    tmpfs:
+      - /tmp
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        printf 'requirepass %s\n' "$$(cat /run/secrets/redis_password)" > /tmp/oa-redis.conf
+        chown redis:redis /tmp/oa-redis.conf
+        exec docker-entrypoint.sh redis-server /tmp/oa-redis.conf --appendonly yes
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH=$$(cat /run/secrets/redis_password) redis-cli -n 4 ping | grep -qx PONG']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  kkfileview:
+    <<: *service
+    image: kkfileview:4.4.0-intranet-amd64
+    pull_policy: never
+    platform: linux/amd64
+    environment:
+      TZ: Asia/Shanghai
+      KK_FILE_DIR: /var/cache/kkfileview/
+      KK_TRUST_HOST: host.docker.internal,127.0.0.1,localhost
+    ports:
+      - "127.0.0.1:8012:8012"
+    volumes:
+      - kk-cache:/var/cache/kkfileview
+      # 首次创建卷时，由本机内网版镜像提供中文字体。
+      - office-fonts:/usr/share/fonts/chinese:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8012/"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 90s
+
+  onlyoffice:
+    <<: *service
+    image: oa-test/onlyoffice:9.4.0-129
+    pull_policy: never
+    platform: linux/amd64
+    depends_on:
+      - kkfileview
+    environment:
+      TZ: Asia/Shanghai
+      # 现有 OnlyOfficePage.vue 使用无签名配置，仅允许本机访问。
+      JWT_ENABLED: "false"
+      ALLOW_PRIVATE_IP_ADDRESS: "true"
+      ALLOW_META_IP_ADDRESS: "false"
+    ports:
+      - "127.0.0.1:18080:80"
+    volumes:
+      - office-data:/var/www/onlyoffice/Data
+      - office-lib:/var/lib/onlyoffice
+      - office-logs:/var/log/onlyoffice
+      - office-pg:/var/lib/postgresql
+      - type: volume
+        source: office-fonts
+        target: /usr/share/fonts/truetype/custom
+        read_only: true
+        volume:
+          nocopy: true
+    stop_grace_period: 1m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1/healthcheck | grep -qx true"]
+      interval: 15s
+      timeout: 8s
+      retries: 12
+      start_period: 150s
+
+  minio:
+    <<: *service
+    profiles: [storage]
+    image: chainguard/minio@sha256:9e0fad30710a7b9d362aeb2f730cf6b431906dd1a67ed8f21b092af81f3f1513
+    command: ["server", "/home/nonroot/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: oa-test
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_password
+    secrets:
+      - minio_password
+    ports:
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:19001:9001"
+    volumes:
+      - minio-data:/home/nonroot
+
+networks:
+  database:
+    driver: bridge
+
+secrets:
+  minio_password:
+    file: ./.local/minio-password
+  kingbase_password:
+    file: ./.local/spring/spring.datasource.dynamic.datasource.master.password
+  redis_password:
+    file: ./.local/spring/spring.redis.password
+
+volumes:
+  minio-data:
+  kingbase-data:
+  redis-data:
+  kk-cache:
+  office-fonts:
+  office-data:
+  office-lib:
+  office-logs:
+  office-pg:
