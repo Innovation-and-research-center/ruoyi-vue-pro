@@ -140,30 +140,46 @@
 
     </sql>
 
+    <sql id="HistoryBusinessType">
+        CASE
+            WHEN rd.id IS NOT NULL THEN '收文'
+            WHEN lv.id IS NOT NULL THEN '请假管理'
+            WHEN te.id IS NOT NULL THEN '因公外出'
+            WHEN cf.id IS NOT NULL THEN '会议报告单'
+            WHEN bpm.business_type = 'xzfy' THEN '行政复议'
+            WHEN bpm.business_type = 'xzss' THEN '行政诉讼'
+            ELSE '历史流程'
+        END AS category,
+        CASE
+            WHEN rd.id IS NOT NULL THEN 'receive_doc'
+            WHEN lv.id IS NOT NULL THEN 'leave'
+            WHEN te.id IS NOT NULL THEN 'time_explain'
+            WHEN cf.id IS NOT NULL THEN 'confflow'
+            WHEN bpm.business_type = 'xzfy' THEN 'xzfy'
+            WHEN bpm.business_type = 'xzss' THEN 'xzss'
+            ELSE 'history'
+        END AS "processDefinitionKey",
+    </sql>
+
+    <sql id="HistoryDepartment">
+        <choose>
+            <when test="deferHistoryBusiness">p.responsible_dept</when>
+            <otherwise>COALESCE(rd.send_dept, p.responsible_dept)</otherwise>
+        </choose>
+    </sql>
+
     <sql id="UnifiedHistoryData">
             SELECT
                 CAST(p.proinst_id AS VARCHAR) AS id,
                 p.proinst_name AS name,
-                CASE
-                    WHEN rd.id IS NOT NULL THEN '收文'
-                    WHEN lv.id IS NOT NULL THEN '请假管理'
-                    WHEN te.id IS NOT NULL THEN '因公外出'
-                    WHEN cf.id IS NOT NULL THEN '会议报告单'
-                    WHEN bpm.business_type = 'xzfy' THEN '行政复议'
-                    WHEN bpm.business_type = 'xzss' THEN '行政诉讼'
-                    ELSE '历史流程'
-                END AS category,
-                CASE
-                    WHEN rd.id IS NOT NULL THEN 'receive_doc'
-                    WHEN lv.id IS NOT NULL THEN 'leave'
-                    WHEN te.id IS NOT NULL THEN 'time_explain'
-                    WHEN cf.id IS NOT NULL THEN 'confflow'
-                    WHEN bpm.business_type = 'xzfy' THEN 'xzfy'
-                    WHEN bpm.business_type = 'xzss' THEN 'xzss'
-                    ELSE 'history'
-                END AS "processDefinitionKey",
+                <choose>
+                    <when test="deferHistoryBusiness">
+                        CAST(NULL AS VARCHAR) AS category, CAST(NULL AS VARCHAR) AS "processDefinitionKey",
+                    </when>
+                    <otherwise><include refid="HistoryBusinessType" /></otherwise>
+                </choose>
                 p.creator AS "startUserNickname",
-                COALESCE(rd.send_dept, p.responsible_dept) AS "startDeptName",
+                <include refid="HistoryDepartment" /> AS "startDeptName",
                 p.start_date AS "createTime",
                 p.end_date AS "endTime",
                 CASE
@@ -176,7 +192,7 @@
                 NULL AS "processReason",
                 CASE WHEN p.end_date IS NULL THEN p.inact ELSE NULL END AS "currTaskName",
                 CASE WHEN p.end_date IS NULL THEN p.intransactor ELSE NULL END AS "currTaskAssignee",
-                COALESCE(rd.send_dept, p.responsible_dept) AS "sourceUnit",
+                <include refid="HistoryDepartment" /> AS "sourceUnit",
                 <choose>
                     <when test="reqVO.orderField == 'source' and validSort"><include refid="HistoryDisplaySource"><property name="projectId" value="p.project_id" /></include></when>
                     <otherwise>CAST(NULL AS VARCHAR)</otherwise>
@@ -412,20 +428,57 @@
         )
     </sql>
 
-    <!--
-      分页前只计算筛选和排序需要的展示字段；分页后补齐其余字段。
-      保留原有权限、关联、标量子查询和排序，不用聚合或重新关联改变行数。
-      总数与列表仍在同一条语句的快照内读取。
-    -->
+    <!-- 每个聚合只按当前页的项目编号查一次，空项目也只产生一行。分类优先级与历史筛选一致。 -->
+    <sql id="PageHistoryBusiness">
+        LEFT JOIN LATERAL (
+            SELECT <include refid="HistoryBusinessType" /> rd.send_dept
+            FROM (
+                SELECT MAX(id) AS id, MAX(send_dept) AS send_dept FROM bpm_receive_doc
+                WHERE project_id = unified."projectId" AND COALESCE(deleted, 0) = 0
+            ) rd
+            CROSS JOIN (
+                SELECT MAX(id) AS id FROM bpm_leave
+                WHERE project_id = unified."projectId" AND COALESCE(deleted, 0) = 0
+            ) lv
+            CROSS JOIN (
+                SELECT MAX(id) AS id FROM t_time_explain
+                WHERE project_id = unified."projectId" AND COALESCE(deleted, 0) = 0
+            ) te
+            CROSS JOIN (
+                SELECT MAX(id) AS id FROM t_confflow
+                WHERE project_id = unified."projectId" AND COALESCE(deleted, 0) = 0
+            ) cf
+            CROSS JOIN (
+                SELECT MIN(business_type) AS business_type FROM hist_wf.biz_project_map
+                WHERE project_id = unified."projectId" AND business_type IN ('xzfy', 'xzss')
+            ) bpm
+        ) business ON unified."isHistory"
+    </sql>
+
+    <!-- 权限、筛选、排序和总数均在同一条语句中完成，仅推迟不参与这些判断的展示字段。 -->
     <select id="selectUnifiedList" resultMap="UnifiedResultMap">
         <bind name="validSort" value="reqVO.orderDirection == 'asc' or reqVO.orderDirection == 'desc'" />
+        <bind name="deferHistoryBusiness" value="
+                reqVO.dataType != '现有数据'
+                and (superAdmin or managedProcessDefinitionKeys == null or managedProcessDefinitionKeys.isEmpty())
+                and (reqVO.category == null or reqVO.category == '')
+                and (reqVO.processDefinitionKey == null or reqVO.processDefinitionKey == '')
+                and (reqVO.startDeptName == null or reqVO.startDeptName == '')
+                and !(validSort and (reqVO.orderField == 'category' or reqVO.orderField == 'sourceUnit'))" />
         SELECT
             unified.id,
             unified.name,
-            unified.category,
-            unified."processDefinitionKey",
-            unified."startUserNickname",
-            unified."startDeptName",
+            <choose>
+                <when test="deferHistoryBusiness">
+                    COALESCE(business.category, unified.category) AS category,
+                    COALESCE(business."processDefinitionKey", unified."processDefinitionKey") AS "processDefinitionKey",
+                    unified."startUserNickname",
+                    COALESCE(business.send_dept, unified."startDeptName") AS "startDeptName",
+                </when>
+                <otherwise>
+                    unified.category, unified."processDefinitionKey", unified."startUserNickname", unified."startDeptName",
+                </otherwise>
+            </choose>
             unified."createTime",
             unified."endTime",
             unified.status,
@@ -445,7 +498,14 @@
             </choose> AS "currTaskAssignee",
             <choose>
                 <when test="(reqVO.startDeptName != null and reqVO.startDeptName != '') or (reqVO.orderField == 'sourceUnit' and validSort)">unified."sourceUnit"</when>
-                <otherwise>CASE WHEN unified."isHistory" THEN unified."sourceUnit" ELSE <include refid="CurrentDisplaySourceUnit"><property name="instanceId" value="unified.id" /></include> END</otherwise>
+                <otherwise>
+                    CASE WHEN unified."isHistory" THEN
+                        <choose>
+                            <when test="deferHistoryBusiness">COALESCE(business.send_dept, unified."sourceUnit")</when>
+                            <otherwise>unified."sourceUnit"</otherwise>
+                        </choose>
+                    ELSE <include refid="CurrentDisplaySourceUnit"><property name="instanceId" value="unified.id" /></include> END
+                </otherwise>
             </choose> AS "sourceUnit",
             <choose>
                 <when test="reqVO.orderField == 'source' and validSort">unified.source</when>
@@ -474,11 +534,13 @@
             <include refid="UnifiedOrderBy" />
             LIMIT #{reqVO.pageSize} OFFSET (#{reqVO.pageNo} - 1) * #{reqVO.pageSize}
         ) unified
+        <if test="deferHistoryBusiness"><include refid="PageHistoryBusiness" /></if>
         <include refid="UnifiedOrderBy" />
     </select>
 
     <select id="selectUnifiedCount" resultType="java.lang.Long">
         <bind name="validSort" value="false" />
+        <bind name="deferHistoryBusiness" value="false" />
         SELECT COUNT(1)
         FROM <include refid="UnifiedData" />
         <include refid="UnifiedWhere" />

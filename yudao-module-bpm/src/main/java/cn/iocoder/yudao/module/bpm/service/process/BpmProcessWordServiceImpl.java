@@ -20,16 +20,19 @@ import cn.iocoder.yudao.module.system.api.dept.dto.DeptRespDTO;
 import cn.iocoder.yudao.module.system.api.user.AdminUserApi;
 import cn.iocoder.yudao.module.system.api.user.dto.AdminUserRespDTO;
 import com.aspose.words.Bookmark;
+import com.aspose.words.Border;
 import com.aspose.words.Cell;
 import com.aspose.words.CellVerticalAlignment;
 import com.aspose.words.Document;
 import com.aspose.words.DocumentBuilder;
+import com.aspose.words.HeightRule;
 import com.aspose.words.NodeType;
 import com.aspose.words.Node;
 import com.aspose.words.Run;
 import com.aspose.words.Paragraph;
 import com.aspose.words.ParagraphAlignment;
 import com.aspose.words.Row;
+import com.aspose.words.RowFormat;
 import com.aspose.words.SaveFormat;
 import com.aspose.words.Table;
 import org.flowable.engine.history.HistoricProcessInstance;
@@ -347,11 +350,33 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
         }
     }
 
-    /** 收文日期和紧急程度为短字段，避免主题字体变化及默认边距导致标签折行。 */
+    private static Cell getBookmarkCell(Document doc, String name) throws Exception {
+        Bookmark bookmark = doc.getRange().getBookmarks().get(name);
+        return bookmark == null ? null : (Cell) bookmark.getBookmarkStart().getAncestor(NodeType.CELL);
+    }
+
+    private static void formatReceiveTitle(Cell title) throws Exception {
+        if (title == null) return;
+        Row row = title.getParentRow();
+        // 沿用模板列宽，避免长串英文或数字挤窄左侧标签列。
+        row.getParentTable().setAllowAutoFit(false);
+        title.getCellFormat().setWrapText(true);
+
+        RowFormat format = row.getRowFormat();
+        if (format.getHeightRule() != HeightRule.EXACTLY) return;
+        // OnlyOffice 将上边框另计入最小行高，转换时扣除边框，保持短标题的打印高度。
+        Border top = title.getCellFormat().getBorders().getTop();
+        if (top.isVisible() && format.getHeight() > top.getLineWidth()) {
+            format.setHeight(format.getHeight() - top.getLineWidth());
+        }
+        format.setHeightRule(HeightRule.AT_LEAST);
+    }
+
     static void formatReceiveHeader(Document doc) throws Exception {
-        Bookmark bookmark = doc.getRange().getBookmarks().get("cd");
-        if (bookmark == null) return;
-        Cell urgencyCell = (Cell) bookmark.getBookmarkStart().getAncestor(NodeType.CELL);
+        formatReceiveTitle(getBookmarkCell(doc, "bt"));
+
+        // 收文日期和紧急程度为短字段，避免主题字体变化及默认边距导致标签折行。
+        Cell urgencyCell = getBookmarkCell(doc, "cd");
         if (urgencyCell == null) return;
         Row row = urgencyCell.getParentRow();
         if (row.getCells().getCount() != 6) return;

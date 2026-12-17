@@ -246,6 +246,21 @@
         <include refid="DoneWhere" />
     </select>
 
+    <!-- 总数和列表共用无筛选判断，避免带条件的页在筛选前截断历史记录。 -->
+    <sql id="DoneTaskFilterFlags">
+        <bind name="unfilteredDone" value="(reqVO.name == null or reqVO.name == '')
+                and reqVO.status == null
+                and (reqVO.category == null or reqVO.category == '')
+                and (reqVO.processDefinitionKey == null or reqVO.processDefinitionKey == '')
+                and (reqVO.createTime == null or reqVO.createTime.length == 0)
+                and (reqVO.processInstanceName == null or reqVO.processInstanceName == '')
+                and (reqVO.processInstanceId == null or reqVO.processInstanceId == '')
+                and reqVO.urgencyDegree == null
+                and (reqVO.sendingUnit == null or reqVO.sendingUnit == '')
+                and (reqVO.dueDate == null or reqVO.dueDate.length == 0)
+                and (reqVO.processDeadline == null or reqVO.processDeadline.length == 0)" />
+    </sql>
+
     <sql id="UnifiedDoneTaskData">
         <bind name="VAR_URGENCY" value="@cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmnVariableConstants@PROCESS_URGENCY_DEGREE" />
         <bind name="VAR_SOURCE_UNIT" value="@cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmnVariableConstants@PROCESS_SOURCE_UNIT" />
@@ -340,8 +355,8 @@
             UNION ALL
 
             SELECT
-                CONCAT('HISTORY_TASK:', a.actinst_id) AS id,
-                a.actinst_name AS name,
+                CONCAT('HISTORY_TASK:', h.actinst_id) AS id,
+                h.actinst_name AS name,
                 CASE
                     WHEN rd.id IS NOT NULL THEN '收文'
                     WHEN lv.id IS NOT NULL THEN '请假管理'
@@ -351,23 +366,23 @@
                     WHEN bpm.business_type = 'xzss' THEN '行政诉讼'
                     ELSE '历史流程'
                 END AS "taskName",
-                a.start_date AS "createTime",
-                a.end_date AS "endTime",
+                h.start_date AS "createTime",
+                h.end_date AS "endTime",
                 CASE
-                    WHEN a.start_date IS NOT NULL AND a.end_date IS NOT NULL
-                    THEN CAST(EXTRACT(EPOCH FROM (a.end_date - a.start_date)) * 1000 AS BIGINT)
+                    WHEN h.start_date IS NOT NULL AND h.end_date IS NOT NULL
+                    THEN CAST(EXTRACT(EPOCH FROM (h.end_date - h.start_date)) * 1000 AS BIGINT)
                     ELSE NULL
                 END AS "durationInMillis",
-                a.will_finish_date AS "dueDate",
-                CAST(p.emergency AS VARCHAR) AS "urgencyDegree",
-                p.deadline AS "deadlineDate",
-                COALESCE(rd.send_dept, p.responsible_dept) AS source,
+                h.will_finish_date AS "dueDate",
+                CAST(h.emergency AS VARCHAR) AS "urgencyDegree",
+                h.deadline AS "deadlineDate",
+                COALESCE(rd.send_dept, h.responsible_dept) AS source,
                 2 AS status,
-                a.actinst_comment AS reason,
-                CAST(a.actinst_id AS VARCHAR) AS "taskDefinitionKey",
-                CAST(p.proinst_id AS VARCHAR) AS "processInstanceId",
-                p.proinst_name AS "processInstanceName",
-                p.start_date AS "processInstanceCreateTime",
+                h.actinst_comment AS reason,
+                CAST(h.actinst_id AS VARCHAR) AS "taskDefinitionKey",
+                CAST(h.proinst_id AS VARCHAR) AS "processInstanceId",
+                h.proinst_name AS "processInstanceName",
+                h.process_start_date AS "processInstanceCreateTime",
                 NULL AS "processDefinitionId",
                 CASE
                     WHEN rd.id IS NOT NULL THEN 'receive_doc'
@@ -378,46 +393,61 @@
                     WHEN bpm.business_type = 'xzss' THEN 'xzss'
                     ELSE 'history'
                 END AS "processDefinitionKey",
-                p.creator AS "startUserNickname",
-                a.transactor AS "assigneeNickname",
+                h.creator AS "startUserNickname",
+                h.transactor AS "assigneeNickname",
                 TRUE AS "isHistory",
-                p.project_id AS "projectId",
+                h.project_id AS "projectId",
                 'history' AS "sourceType",
-                CAST(a.actinst_id AS VARCHAR) AS "sortId"
-            FROM hist_wf.actinst a
-            JOIN hist_wf.proinst p ON p.source_schema = a.source_schema AND p.proinst_id = a.proinst_id
-            LEFT JOIN (
+                CAST(h.actinst_id AS VARCHAR) AS "sortId"
+            FROM (
+                SELECT a.actinst_id, a.actinst_name, a.start_date, a.end_date, a.will_finish_date,
+                       a.actinst_comment, a.transactor, p.proinst_id, p.proinst_name,
+                       p.start_date AS process_start_date, p.emergency, p.deadline,
+                       p.responsible_dept, p.creator, p.project_id
+                FROM hist_wf.actinst a
+                JOIN hist_wf.proinst p ON p.source_schema = a.source_schema AND p.proinst_id = a.proinst_id
+                WHERE a.user_id = #{userId} AND a.end_date IS NOT NULL
+                <if test="limitDoneHistory">
+                    <!-- 合并两类已办后，历史分支最多只需贡献前 pageNo × pageSize 条。 -->
+                    ORDER BY a.end_date DESC, CAST(a.actinst_id AS VARCHAR) DESC
+                    LIMIT (CAST(#{reqVO.pageNo} AS BIGINT) * #{reqVO.pageSize})
+                </if>
+            ) h
+            LEFT JOIN LATERAL (
                 SELECT project_id, MAX(id) AS id, MAX(send_dept) AS send_dept
                 FROM bpm_receive_doc
                 WHERE COALESCE(deleted, 0) = 0
+                <if test="limitDoneHistory">AND project_id = h.project_id</if>
                 GROUP BY project_id
-            ) rd ON rd.project_id = p.project_id
-            LEFT JOIN (
+            ) rd ON rd.project_id = h.project_id
+            LEFT JOIN LATERAL (
                 SELECT project_id, MAX(id) AS id
                 FROM bpm_leave
                 WHERE COALESCE(deleted, 0) = 0
+                <if test="limitDoneHistory">AND project_id = h.project_id</if>
                 GROUP BY project_id
-            ) lv ON lv.project_id = p.project_id
-            LEFT JOIN (
+            ) lv ON lv.project_id = h.project_id
+            LEFT JOIN LATERAL (
                 SELECT project_id, MAX(id) AS id
                 FROM t_time_explain
                 WHERE COALESCE(deleted, 0) = 0
+                <if test="limitDoneHistory">AND project_id = h.project_id</if>
                 GROUP BY project_id
-            ) te ON te.project_id = p.project_id
-            LEFT JOIN (
+            ) te ON te.project_id = h.project_id
+            LEFT JOIN LATERAL (
                 SELECT project_id, MAX(id) AS id
                 FROM t_confflow
                 WHERE COALESCE(deleted, 0) = 0
+                <if test="limitDoneHistory">AND project_id = h.project_id</if>
                 GROUP BY project_id
-            ) cf ON cf.project_id = p.project_id
-            LEFT JOIN (
+            ) cf ON cf.project_id = h.project_id
+            LEFT JOIN LATERAL (
                 SELECT project_id, MIN(business_type) AS business_type
                 FROM hist_wf.biz_project_map
                 WHERE business_type IN ('xzfy', 'xzss')
+                <if test="limitDoneHistory">AND project_id = h.project_id</if>
                 GROUP BY project_id
-            ) bpm ON bpm.project_id = p.project_id
-            WHERE a.user_id = #{userId}
-              AND a.end_date IS NOT NULL
+            ) bpm ON bpm.project_id = h.project_id
         ) unified
     </sql>
 
@@ -474,6 +504,10 @@
     </sql>
 
     <select id="selectUnifiedDoneTaskList" resultMap="UnifiedDoneTaskResultMap">
+        <include refid="DoneTaskFilterFlags" />
+        <bind name="limitDoneHistory" value="unfilteredDone and
+                (reqVO.orderField == null or reqVO.orderField == '' or
+                 (reqVO.orderField == 'endTime' and reqVO.orderDirection == 'desc'))" />
         SELECT *
         FROM <include refid="UnifiedDoneTaskData" />
         <include refid="UnifiedDoneTaskWhere" />
@@ -502,23 +536,15 @@
     </select>
 
     <select id="selectUnifiedDoneTaskCount" resultType="java.lang.Long">
+        <include refid="DoneTaskFilterFlags" />
+        <bind name="limitDoneHistory" value="false" />
         <choose>
             <!--
                 已办页首屏不带筛选条件时，只统计两个数据源的基础记录。
                 避免 COUNT 复用 UnifiedDoneTaskData，导致无意义地计算展示字段、变量子查询，
                 并对多张业务表执行全表 GROUP BY。带筛选条件时继续走原查询，保证语义不变。
             -->
-            <when test="(reqVO.name == null or reqVO.name == '')
-                    and reqVO.status == null
-                    and (reqVO.category == null or reqVO.category == '')
-                    and (reqVO.processDefinitionKey == null or reqVO.processDefinitionKey == '')
-                    and (reqVO.createTime == null or reqVO.createTime.length == 0)
-                    and (reqVO.processInstanceName == null or reqVO.processInstanceName == '')
-                    and (reqVO.processInstanceId == null or reqVO.processInstanceId == '')
-                    and reqVO.urgencyDegree == null
-                    and (reqVO.sendingUnit == null or reqVO.sendingUnit == '')
-                    and (reqVO.dueDate == null or reqVO.dueDate.length == 0)
-                    and (reqVO.processDeadline == null or reqVO.processDeadline.length == 0)">
+            <when test="unfilteredDone">
                 <bind name="VAR_PROCESS_STATUS" value="@cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmnVariableConstants@PROCESS_INSTANCE_VARIABLE_STATUS" />
                 <bind name="TASK_STATUS" value="@cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmnVariableConstants@TASK_VARIABLE_STATUS" />
                 <bind name="START_USER_NODE_ID" value="@cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmnModelConstants@START_USER_NODE_ID" />

@@ -6,14 +6,18 @@ import cn.iocoder.yudao.module.bpm.framework.print.BpmProcessPrintDataFactory;
 import cn.iocoder.yudao.module.bpm.framework.print.BpmProcessPrintDataHandler;
 import cn.iocoder.yudao.module.bpm.service.historyworkflow.HistoryWorkflowService;
 import cn.iocoder.yudao.module.infra.api.file.FileApi;
+import com.aspose.words.Cell;
 import com.aspose.words.Document;
+import com.aspose.words.HeightRule;
 import com.aspose.words.Node;
 import com.aspose.words.NodeType;
+import com.aspose.words.RowFormat;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Collections;
@@ -54,6 +58,25 @@ class HistoryWorkflowWordTest {
         assertSignedRow(doc, "历史分管领导意见", "测试乙", "2025年07月04日");
         assertSignedRow(doc, "历史第二位分管意见", "测试丙", "2025年07月05日");
         assertFalse(doc.getText().contains("空意见签名"));
+    }
+
+    @Test
+    void receiveTitleCanGrowBeyondTheOriginalTemplateHeight() throws Exception {
+        String subject = "关于开展年度综合业务系统收文阅办单打印测试并做好多部门协同审核、"
+                + "业务资料归档和意见反馈工作的通知（含工作时间安排和具体实施细则）";
+        businessHandler("receice_doc_v2_copy_copy", Collections.singletonMap("subject", subject));
+        Cell title = bookmarkCell(generate("receive_doc", Collections.emptyList()), "bt");
+        RowFormat row = title.getParentRow().getRowFormat();
+
+        assertTrue(title.getText().contains(subject));
+        assertTrue(title.getCellFormat().getWrapText());
+        assertFalse(title.getParentRow().getParentTable().getAllowAutoFit());
+        assertEquals(HeightRule.AT_LEAST, row.getHeightRule());
+        try (InputStream input = getClass().getResourceAsStream("/templates/YW收文.docx")) {
+            Cell original = bookmarkCell(new Document(input), "bt");
+            double printHeight = row.getHeight() + title.getCellFormat().getBorders().getTop().getLineWidth();
+            assertEquals(original.getParentRow().getRowFormat().getHeight(), printHeight, 0.01);
+        }
     }
 
     @Test
@@ -188,8 +211,11 @@ class HistoryWorkflowWordTest {
     }
 
     private static void assertBookmarkCellContains(Document doc, String bookmarkName, String value) throws Exception {
-        Node cell = doc.getRange().getBookmarks().get(bookmarkName).getBookmarkStart().getAncestor(NodeType.CELL);
-        assertTrue(cell.getText().contains(value), bookmarkName);
+        assertTrue(bookmarkCell(doc, bookmarkName).getText().contains(value), bookmarkName);
+    }
+
+    private static Cell bookmarkCell(Document doc, String bookmarkName) throws Exception {
+        return (Cell) doc.getRange().getBookmarks().get(bookmarkName).getBookmarkStart().getAncestor(NodeType.CELL);
     }
 
     private static void assertSignedRow(Document doc, String content, String signer, String date) throws Exception {

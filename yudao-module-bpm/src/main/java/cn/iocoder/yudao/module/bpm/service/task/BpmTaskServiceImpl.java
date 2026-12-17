@@ -263,9 +263,8 @@ public class BpmTaskServiceImpl implements BpmTaskService {
         if (count == 0) {
             return PageResult.empty();
         }
-        // COUNT 不需要加载流程变量；仅在读取当前页数据时补充，避免放大统计查询。
-        List<Task> tasks = taskQuery.includeProcessVariables()
-                .listPage(PageUtils.getStart(pageVO), pageVO.getPageSize());
+        // 待办页统一从批量查询的流程实例取变量，避免任务分页再次关联变量表。
+        List<Task> tasks = taskQuery.listPage(PageUtils.getStart(pageVO), pageVO.getPageSize());
         return new PageResult<>(tasks, count);
     }
 
@@ -281,7 +280,6 @@ public class BpmTaskServiceImpl implements BpmTaskService {
         // 一次批量查询分页内的任务，避免按 taskId 逐条查询产生 N+1；再按 SQL 返回的 ID 顺序还原排序。
         Map<String, Task> taskMap = convertMap(taskService.createTaskQuery()
                 .taskIds(new HashSet<>(taskIds))
-                .includeProcessVariables()
                 .list(), Task::getId);
         List<Task> tasks = taskIds.stream()
                 .map(taskMap::get)
