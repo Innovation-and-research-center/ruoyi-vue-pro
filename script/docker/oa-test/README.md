@@ -62,7 +62,9 @@ docker compose exec -T kingbase ksql -X -U kingbase -d test -c "
 
 ## 连接项目
 
-运行一次 `./start.sh` 后，在 IDEA 里直接启动或重启 `YudaoServerApplication`，使用默认的 `local` 环境即可。工作目录可以是项目根目录或 `yudao-server` 目录，无需额外的 JVM 参数。后端端口为 `48080`，连接本机金仓 `test` 库和 Redis 第 4 库。Druid 为每个新建的金仓连接设置 `Asia/Hong_Kong` 时区。
+运行一次 `./start.sh` 后，在 IDEA 里直接启动或重启 `YudaoServerApplication`，使用默认的 `local` 环境即可。工作目录可以是项目根目录或 `yudao-server` 目录，无需额外的 JVM 参数。后端端口为 `48080`，连接本机金仓 `test` 库和 Redis 第 4 库。
+
+`backend.properties` 让 Druid 为本机 OA 连接设置 `Asia/Hong_Kong` 时区和 `work_mem=32MB`，并将 BPM、系统、基础模块的 MyBatis 日志设为 `INFO`。工作内存按排序、哈希等操作分别使用，并发时可能叠加。若要恢复金仓默认值，从连接初始化语句中删去 `SET work_mem` 子句，保留时区设置。修改后重启后端即可，无需重启金仓。
 
 `start.sh` 在服务就绪后生成 `.local/active.properties`。`application-local.yaml` 通过它加载 `backend.properties` 和 `.local/spring/` 下的凭据。项目移动后要重新执行 `./start.sh` 以更新目录。停止容器后，本机配置仍然生效。若启动时找不到这个文件，`local` 会沿用原有的远程连接配置。
 
