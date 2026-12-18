@@ -7,11 +7,7 @@ import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import cn.iocoder.yudao.framework.common.enums.CommonStatusEnum;
 import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
-import cn.iocoder.yudao.module.system.controller.admin.user.vo.user.UserSaveReqVO;
 import cn.iocoder.yudao.module.system.dal.dataobject.user.AdminUserDO;
-import cn.iocoder.yudao.module.system.service.logger.LoginLogService;
-import cn.iocoder.yudao.module.system.service.oauth2.OAuth2TokenService;
-import cn.iocoder.yudao.module.system.service.permission.PermissionService;
 import cn.iocoder.yudao.module.system.service.user.AdminUserService;
 import cn.iocoder.yudao.module.system.util.AESUtils;
 import io.swagger.v3.oas.annotations.Operation;
@@ -28,7 +24,9 @@ import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.util.*;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 @Tag(name = "单点登录")
@@ -42,19 +40,7 @@ public class SsoController {
     private AdminUserService adminUserService;
 
     @Resource
-    private OAuth2TokenService oauth2TokenService;
-
-    @Resource
-    private LoginLogService loginLogService;
-
-    @Resource
-    private AdminUserService userService;
-
-    @Resource
     private StringRedisTemplate stringRedisTemplate;
-
-    @Resource
-    private PermissionService permissionService;
 
     @Value("${oa.sso.frontend-url:http://localhost:8081}")
     private String frontendUrl;;
@@ -70,7 +56,6 @@ public class SsoController {
         if (StrUtil.isBlank(token)) {
             token = params.get("Token"); // 兼容大小写
         }
-        log.info("SSO接收到回调Token: {}", token);
 
         try {
             // 1. 基础校验 Token
@@ -101,7 +86,7 @@ public class SsoController {
                 throw new IllegalArgumentException("token_decode_error");
             }
 
-            // ================== 第一步：解析手机号 (最核心，因为要作为后续的保底) ==================
+            // SSO 只使用解密后的手机号匹配本地账号。
             String encryptStr = userInfoJson.getStr("encrypt_str");
             String userPhone = null;
             if (StrUtil.isNotBlank(encryptStr)) {
@@ -119,65 +104,30 @@ public class SsoController {
                 throw new IllegalArgumentException("phone_number_not_found");
             }
 
-            // ================== 第二步：处理用户名 (为空则用手机号保底) ==================
-            String username = userInfoJson.getStr("user_name");
-            if (StrUtil.isBlank(username)) {
-                username = userPhone;
-                log.info("SSO未获取到user_name，使用手机号 {} 作为默认用户名", username);
+            // 只匹配租户 1 的已有账号，不按用户名兜底或创建用户。
+            TenantContextHolder.setTenantId(1L);
+            TenantContextHolder.setIgnore(false);
+            List<AdminUserDO> users = adminUserService.getSsoUsersByMobile(userPhone);
+            if (users.isEmpty()) {
+                throw new SecurityException("user_not_found");
             }
-
-            // ================== 第三步：处理昵称 (为空则用 username 保底) ==================
-            String encodedNickname = userInfoJson.getStr("user_nickname");
-            String nickname = username; // 默认保底
-            if (StrUtil.isNotBlank(encodedNickname)) {
-                try {
-                    nickname = java.net.URLDecoder.decode(encodedNickname, StandardCharsets.UTF_8.name());
-                } catch (Exception e) {
-                    log.error("SSO昵称解码失败: {}", encodedNickname);
-                }
+            if (users.size() > 1) {
+                throw new SecurityException("user_mobile_conflict");
+            }
+            AdminUserDO user = users.get(0);
+            if (CommonStatusEnum.DISABLE.getStatus().equals(user.getStatus())) {
+                throw new SecurityException("user_disabled");
             }
 
             String dingId = userInfoJson.getStr("ding_id");
-            // SSO 用户统一归属租户 1，查询和创建均启用租户隔离。
-            TenantContextHolder.setTenantId(1L);
-            TenantContextHolder.setIgnore(false);
-            AdminUserDO finalUser = adminUserService.getUserByMobile(userPhone);
-            // ================== 第四步：核心匹配逻辑：以手机号为准 ==================
-            if (finalUser == null) {
-                // 手机号没查到 -> 新增用户
-                log.info("SSO手机号 {} 未匹配到用户，准备新增。保底账号: {}", userPhone, username);
-
-                // 防重校验：如果 Token 里的 username 已经被别的手机号占用了，新增时强制用手机号作为账号名
-                if (adminUserService.getUserByUsername(username) != null) {
-                    username = userPhone;
-                }
-
-                try {
-                    Long newUserId = adminUserService.createSsoUser(username, userPhone, nickname, dingId);
-                    finalUser = adminUserService.getUser(newUserId);
-                } catch (Exception e) {
-                    log.error("SSO自动创建用户失败", e);
-                    throw new RuntimeException("user_create_failed");
-                }
-            } else {
-                // 手机号能查到 -> 无论用户名是否一致，都直接使用该用户，不新增
-                log.info("SSO手机号 {} 匹配成功，登录用户: {}", userPhone, finalUser.getUsername());
-
-                if (CommonStatusEnum.DISABLE.getStatus().equals(finalUser.getStatus())) {
-                    throw new SecurityException("user_disabled");
-                }
-                // 按需同步 ding_id 等信息
-                if (StrUtil.isNotBlank(dingId) && !Objects.equals(dingId, finalUser.getDingId())) {
-                    adminUserService.updateUserDingId(finalUser.getId(), dingId);
-                }
+            if (StrUtil.isNotBlank(dingId) && !Objects.equals(dingId, user.getDingId())) {
+                adminUserService.updateUserDingId(user.getId(), dingId);
             }
 
-            // ================== 第六步：生成 Ticket ==================
             String ticket = IdUtil.fastSimpleUUID();
             String redisKey = TICKET_REDIS_KEY_PREFIX + ticket;
-            stringRedisTemplate.opsForValue().set(redisKey, String.valueOf(finalUser.getId()), 60, TimeUnit.SECONDS);
+            stringRedisTemplate.opsForValue().set(redisKey, String.valueOf(user.getId()), 60, TimeUnit.SECONDS);
 
-            // ================== 第七步：重定向回前端 ==================
             String redirectUrl = StrUtil.format("{}/sso-redirect?ticket={}", frontendUrl, ticket);
             response.sendRedirect(redirectUrl);
 
@@ -187,7 +137,7 @@ public class SsoController {
             String errorCode = "sso_exception"; // 默认错误码
 
             // 提取具体的错误标识
-            if (e instanceof IllegalArgumentException || e instanceof SecurityException || "user_create_failed".equals(e.getMessage())) {
+            if (e instanceof IllegalArgumentException || e instanceof SecurityException) {
                 errorCode = e.getMessage();
             }
 

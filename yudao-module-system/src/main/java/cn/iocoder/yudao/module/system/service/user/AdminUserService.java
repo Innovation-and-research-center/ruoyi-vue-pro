@@ -120,6 +120,11 @@ public interface AdminUserService {
     AdminUserDO getUserByMobile(String mobile);
 
     /**
+     * 查询当前租户的 SSO 候选账号，最多返回两条，包含禁用账号以识别手机号冲突。
+     */
+    List<AdminUserDO> getSsoUsersByMobile(String mobile);
+
+    /**
      * 获得用户分页列表
      *
      * @param reqVO 分页条件
@@ -226,11 +231,6 @@ public interface AdminUserService {
      */
     boolean isPasswordMatch(String rawPassword, String encodedPassword);
 
-
-    /**
-     * 单点登录自动创建用户
-     */
-    Long createSsoUser(String username, String mobile, String nickname, String dingId);
 
     /**
      * 更新用户的钉钉 ID

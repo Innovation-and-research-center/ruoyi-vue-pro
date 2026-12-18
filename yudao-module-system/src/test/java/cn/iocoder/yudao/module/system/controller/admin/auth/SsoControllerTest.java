@@ -2,7 +2,6 @@ package cn.iocoder.yudao.module.system.controller.admin.auth;
 
 import cn.hutool.core.codec.Base64;
 import cn.hutool.json.JSONObject;
-import cn.hutool.json.JSONUtil;
 import cn.iocoder.yudao.framework.common.enums.CommonStatusEnum;
 import cn.iocoder.yudao.framework.tenant.core.context.TenantContextHolder;
 import cn.iocoder.yudao.module.system.dal.dataobject.user.AdminUserDO;
@@ -12,6 +11,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -23,14 +26,20 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -51,7 +60,8 @@ public class SsoControllerTest {
     @Mock
     private HttpServletResponse response;
 
-    private final String FRONTEND_URL = "http://localhost:80";
+    private static final String MOBILE = "test-mobile";
+    private static final String FRONTEND_URL = "http://localhost:80";
 
     @BeforeEach
     void setUp() {
@@ -74,19 +84,9 @@ public class SsoControllerTest {
         return "header." + base64Payload + ".signature";
     }
 
-    /**
-     * 辅助方法：生成基础的 Payload JSON，基于提供的 user.json
-     */
     private JSONObject getBasePayload() {
-        String jsonStr = "{\n" +
-                "  \"tenant_id\" : \"330782\",\n" +
-                "  \"user_tel\" : \"18200006666\",\n" +
-                "  \"user_name\" : \"ymgd\",\n" +
-                "  \"encrypt_str\" : \"dummy_encrypted_string\",\n" +
-                "  \"user_nickname\" : \"%E4%B8%9A%E5%8A%A1%E7%AE%A1%E7%90%86%E5%91%98\",\n" + // 业务管理员
-                "  \"ding_id\" : \"ding123\"\n" +
-                "}";
-        return JSONUtil.parseObj(jsonStr);
+        return new JSONObject().set("encrypt_str", "mock-encrypted")
+                .set("user_name", "existing-username").set("ding_id", "ding-current");
     }
 
     @Test
@@ -124,148 +124,135 @@ public class SsoControllerTest {
 
         ssoController.ssoLogin(params, response);
         verify(response).sendRedirect(FRONTEND_URL + "/sso-error?error=phone_number_not_found");
+        verifyNoInteractions(adminUserService, stringRedisTemplate, valueOperations);
     }
 
     @Test
-    void testSsoLogin_NewUserCreateSuccess() throws Exception {
-        JSONObject payload = getBasePayload();
-        Map<String, String> params = new HashMap<>();
-        params.put("token", generateMockToken(payload));
+    void testSsoLogin_UnknownMobileDoesNotFallBackToUsername() throws IOException {
+        mockSsoUsers();
 
-        try (MockedStatic<AESUtils> aesUtilsMock = mockStatic(AESUtils.class)) {
-            // Mock 解密手机号
-            aesUtilsMock.when(() -> AESUtils.decrypt(anyString(), anyString())).thenReturn("18200006666_1234");
+        loginWithMobile(getBasePayload());
 
-            // Mock 查询手机号不存在
-            when(adminUserService.getUserByMobile("18200006666")).thenAnswer(invocation -> {
-                assertEquals(1L, TenantContextHolder.getTenantId());
-                assertFalse(TenantContextHolder.isIgnore());
-                return null;
-            });
-            // Mock 查询用户名不冲突
-            when(adminUserService.getUserByUsername("ymgd")).thenReturn(null);
-
-            // Mock 创建用户并返回ID
-            when(adminUserService.createSsoUser(eq("ymgd"), eq("18200006666"), eq("业务管理员"), eq("ding123"))).thenReturn(100L);
-
-            AdminUserDO mockCreatedUser = new AdminUserDO();
-            mockCreatedUser.setId(100L);
-            mockCreatedUser.setUsername("ymgd");
-            mockCreatedUser.setStatus(CommonStatusEnum.ENABLE.getStatus());
-            when(adminUserService.getUser(100L)).thenReturn(mockCreatedUser);
-
-            // Mock Redis
-            when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
-
-            ssoController.ssoLogin(params, response);
-
-            // 验证 Redis 设值和重定向
-            verify(valueOperations).set(startsWith("sso:ticket:"), eq("100"), eq(60L), eq(TimeUnit.SECONDS));
-
-            ArgumentCaptor<String> redirectCaptor = ArgumentCaptor.forClass(String.class);
-            verify(response).sendRedirect(redirectCaptor.capture());
-            assertTrue(redirectCaptor.getValue().startsWith(FRONTEND_URL + "/sso-redirect?ticket="));
-        }
+        verifyRejected("user_not_found");
     }
 
     @Test
-    void testSsoLogin_NewUser_UsernameConflict() throws Exception {
-        JSONObject payload = getBasePayload();
-        Map<String, String> params = new HashMap<>();
-        params.put("token", generateMockToken(payload));
-
-        try (MockedStatic<AESUtils> aesUtilsMock = mockStatic(AESUtils.class)) {
-            aesUtilsMock.when(() -> AESUtils.decrypt(anyString(), anyString())).thenReturn("18200006666_1234");
-
-            when(adminUserService.getUserByMobile("18200006666")).thenReturn(null);
-
-            // Mock 查询用户名存在冲突
-            when(adminUserService.getUserByUsername("ymgd")).thenReturn(new AdminUserDO());
-
-            // 核心验证：发生冲突时，是否回退使用手机号作为 username
-            when(adminUserService.createSsoUser(eq("18200006666"), eq("18200006666"), eq("业务管理员"), eq("ding123"))).thenReturn(101L);
-            when(adminUserService.getUser(101L)).thenReturn(new AdminUserDO().setId(101L).setStatus(CommonStatusEnum.ENABLE.getStatus()));
-            when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
-
-            ssoController.ssoLogin(params, response);
-
-            // 验证确实使用了手机号创建用户
-            verify(adminUserService).createSsoUser(eq("18200006666"), eq("18200006666"), anyString(), anyString());
+    void testSsoLogin_ConcurrentUnknownMobile() throws Exception {
+        CyclicBarrier bothLookingUp = new CyclicBarrier(2);
+        when(adminUserService.getSsoUsersByMobile(MOBILE)).thenAnswer(invocation -> {
+            bothLookingUp.await(5, TimeUnit.SECONDS);
+            return Collections.emptyList();
+        });
+        Callable<HttpServletResponse> login = () -> {
+            HttpServletResponse attempt = mock(HttpServletResponse.class);
+            try {
+                loginWithMobile(getBasePayload(), attempt);
+                return attempt;
+            } finally {
+                TenantContextHolder.clear();
+            }
+        };
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            for (Future<HttpServletResponse> result : pool.invokeAll(Arrays.asList(login, login), 10, TimeUnit.SECONDS)) {
+                verify(result.get()).sendRedirect(FRONTEND_URL + "/sso-error?error=user_not_found");
+            }
+        } finally {
+            pool.shutdownNow();
         }
+        verify(adminUserService, times(2)).getSsoUsersByMobile(MOBILE);
+        verifyNoMoreInteractions(adminUserService);
+        verifyNoInteractions(stringRedisTemplate, valueOperations);
+    }
+
+    @ParameterizedTest
+    @EnumSource(CommonStatusEnum.class)
+    void testSsoLogin_DuplicateMobileRejectsEvenIfOneIsDisabled(CommonStatusEnum secondStatus) throws IOException {
+        mockSsoUsers(new AdminUserDO().setId(100L).setStatus(CommonStatusEnum.ENABLE.getStatus()),
+                new AdminUserDO().setId(101L).setStatus(secondStatus.getStatus()));
+
+        loginWithMobile(getBasePayload());
+
+        verifyRejected("user_mobile_conflict");
     }
 
     @Test
-    void testSsoLogin_ExistingUser_UpdateDingId() throws Exception {
-        JSONObject payload = getBasePayload();
-        Map<String, String> params = new HashMap<>();
-        params.put("token", generateMockToken(payload));
+    void testSsoLogin_ExistingUser_Disabled() throws IOException {
+        mockSsoUsers(new AdminUserDO().setId(300L).setStatus(CommonStatusEnum.DISABLE.getStatus()));
 
-        try (MockedStatic<AESUtils> aesUtilsMock = mockStatic(AESUtils.class)) {
-            aesUtilsMock.when(() -> AESUtils.decrypt(anyString(), anyString())).thenReturn("18200006666_1234");
+        loginWithMobile(getBasePayload());
 
-            AdminUserDO existingUser = new AdminUserDO();
-            existingUser.setId(200L);
-            existingUser.setStatus(CommonStatusEnum.ENABLE.getStatus());
-            existingUser.setDingId("oldDingId"); // 数据库中是旧的 dingId
-
-            // 查到已存在用户
-            when(adminUserService.getUserByMobile("18200006666")).thenAnswer(invocation -> {
-                assertEquals(1L, TenantContextHolder.getTenantId());
-                assertFalse(TenantContextHolder.isIgnore());
-                return existingUser;
-            });
-            when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
-
-            ssoController.ssoLogin(params, response);
-
-            // 验证是否调用了更新 DingId 的方法
-            verify(adminUserService).updateUserDingId(200L, "ding123");
-
-            ArgumentCaptor<String> redirectCaptor = ArgumentCaptor.forClass(String.class);
-            verify(response).sendRedirect(redirectCaptor.capture());
-            assertTrue(redirectCaptor.getValue().startsWith(FRONTEND_URL + "/sso-redirect?ticket="));
-        }
+        verifyRejected("user_disabled");
     }
 
     @Test
-    void testSsoLogin_ExistingUser_Disabled() throws Exception {
-        JSONObject payload = getBasePayload();
-        Map<String, String> params = new HashMap<>();
-        params.put("token", generateMockToken(payload));
+    void testSsoLogin_QueryFailed() throws IOException {
+        when(adminUserService.getSsoUsersByMobile(MOBILE)).thenThrow(new IllegalStateException("query failed"));
 
-        try (MockedStatic<AESUtils> aesUtilsMock = mockStatic(AESUtils.class)) {
-            aesUtilsMock.when(() -> AESUtils.decrypt(anyString(), anyString())).thenReturn("18200006666_1234");
+        loginWithMobile(getBasePayload());
 
-            AdminUserDO existingUser = new AdminUserDO();
-            existingUser.setId(300L);
-            existingUser.setStatus(CommonStatusEnum.DISABLE.getStatus()); // 用户被禁用
-
-            when(adminUserService.getUserByMobile("18200006666")).thenReturn(existingUser);
-
-            ssoController.ssoLogin(params, response);
-
-            // 验证抛出 SecurityException 并重定向到错误页
-            verify(response).sendRedirect(FRONTEND_URL + "/sso-error?error=user_disabled");
-        }
+        verifyRejected("sso_exception");
     }
 
     @Test
-    void testSsoLogin_CreateUserFailed() throws Exception {
-        JSONObject payload = getBasePayload();
-        Map<String, String> params = new HashMap<>();
-        params.put("token", generateMockToken(payload));
+    void testSsoLogin_ExistingUser_UpdateDingId() throws IOException {
+        mockSsoUsers(new AdminUserDO().setId(200L).setStatus(CommonStatusEnum.ENABLE.getStatus()).setDingId("ding-old"));
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
 
-        try (MockedStatic<AESUtils> aesUtilsMock = mockStatic(AESUtils.class)) {
-            aesUtilsMock.when(() -> AESUtils.decrypt(anyString(), anyString())).thenReturn("18200006666_1234");
-            when(adminUserService.getUserByMobile("18200006666")).thenReturn(null);
+        loginWithMobile(getBasePayload());
 
-            // 模拟创建用户时抛出异常
-            when(adminUserService.createSsoUser(anyString(), anyString(), anyString(), anyString()))
-                    .thenThrow(new RuntimeException("DB Error"));
+        verify(adminUserService).updateUserDingId(200L, "ding-current");
+        verifyLoginSuccess();
+    }
 
-            ssoController.ssoLogin(params, response);
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {" ", "ding-current"})
+    void testSsoLogin_ExistingUser_KeepDingId(String dingId) throws IOException {
+        mockSsoUsers(new AdminUserDO().setId(200L).setStatus(CommonStatusEnum.ENABLE.getStatus()).setDingId("ding-current"));
+        when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
 
-            verify(response).sendRedirect(FRONTEND_URL + "/sso-error?error=user_create_failed");
+        loginWithMobile(getBasePayload().set("ding_id", dingId));
+
+        verifyLoginSuccess();
+    }
+
+    private void mockSsoUsers(AdminUserDO... users) {
+        when(adminUserService.getSsoUsersByMobile(MOBILE)).thenAnswer(invocation -> {
+            assertEquals(1L, TenantContextHolder.getTenantId());
+            assertFalse(TenantContextHolder.isIgnore());
+            return Arrays.asList(users);
+        });
+    }
+
+    private void loginWithMobile(JSONObject payload) throws IOException {
+        loginWithMobile(payload, response);
+    }
+
+    private void loginWithMobile(JSONObject payload, HttpServletResponse response) throws IOException {
+        try (MockedStatic<AESUtils> aes = mockStatic(AESUtils.class)) {
+            aes.when(() -> AESUtils.decrypt(eq("mock-encrypted"), anyString())).thenReturn(MOBILE + "_mock");
+            ssoController.ssoLogin(Collections.singletonMap("token", generateMockToken(payload)), response);
         }
     }
+
+    private void verifyRejected(String error) throws IOException {
+        verify(response).sendRedirect(FRONTEND_URL + "/sso-error?error=" + error);
+        verify(adminUserService).getSsoUsersByMobile(MOBILE);
+        verifyNoMoreInteractions(adminUserService);
+        verifyNoInteractions(stringRedisTemplate, valueOperations);
+    }
+
+    private void verifyLoginSuccess() throws IOException {
+        verify(adminUserService).getSsoUsersByMobile(MOBILE);
+        verifyNoMoreInteractions(adminUserService);
+        ArgumentCaptor<String> redirect = ArgumentCaptor.forClass(String.class);
+        verify(response).sendRedirect(redirect.capture());
+        String prefix = FRONTEND_URL + "/sso-redirect?ticket=";
+        assertTrue(redirect.getValue().startsWith(prefix));
+        String ticket = redirect.getValue().substring(prefix.length());
+        assertFalse(ticket.isEmpty());
+        verify(valueOperations).set("sso:ticket:" + ticket, "200", 60L, TimeUnit.SECONDS);
+    }
+
 }

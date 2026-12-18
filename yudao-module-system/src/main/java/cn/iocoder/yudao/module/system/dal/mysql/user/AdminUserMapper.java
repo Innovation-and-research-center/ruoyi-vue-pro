@@ -28,6 +28,13 @@ public interface AdminUserMapper extends BaseMapperX<AdminUserDO> {
         return selectOne(AdminUserDO::getMobile, mobile);
     }
 
+    default List<AdminUserDO> selectSsoUsersByMobile(String mobile) {
+        return selectList(new LambdaQueryWrapperX<AdminUserDO>()
+                .select(AdminUserDO::getId, AdminUserDO::getStatus, AdminUserDO::getDingId)
+                .eq(AdminUserDO::getMobile, mobile)
+                .last("LIMIT 2"));
+    }
+
     default PageResult<AdminUserDO> selectPage(UserPageReqVO reqVO, Long deptId, Collection<Long> userIds) {
         if (deptId == null) {
             MPJLambdaWrapperX<AdminUserDO> wrapper = new MPJLambdaWrapperX<>();

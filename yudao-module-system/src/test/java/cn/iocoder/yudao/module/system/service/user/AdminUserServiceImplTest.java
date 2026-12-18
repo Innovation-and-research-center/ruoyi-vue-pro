@@ -28,6 +28,8 @@ import cn.iocoder.yudao.module.system.service.dept.PostService;
 import cn.iocoder.yudao.module.system.service.oauth2.OAuth2TokenService;
 import cn.iocoder.yudao.module.system.service.permission.PermissionService;
 import cn.iocoder.yudao.module.system.service.tenant.TenantService;
+import cn.iocoder.yudao.module.system.service.userdeptmember.UserDeptMemberService;
+import cn.iocoder.yudao.module.system.service.userdeptmember.UserDeptMemberServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.stubbing.Answer;
@@ -58,7 +60,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
-@Import(AdminUserServiceImpl.class)
+@Import({AdminUserServiceImpl.class, UserDeptMemberServiceImpl.class})
 public class AdminUserServiceImplTest extends BaseDbUnitTest {
 
     @Resource
@@ -68,6 +70,8 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
     private AdminUserMapper userMapper;
     @Resource
     private UserPostMapper userPostMapper;
+    @Resource
+    private UserDeptMemberService userDeptMemberService;
 
     @MockBean
     private DeptService deptService;
@@ -98,6 +102,8 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
         UserSaveReqVO reqVO = randomPojo(UserSaveReqVO.class, o -> {
             o.setSex(RandomUtil.randomEle(SexEnum.values()).getSex());
             o.setMobile(randomString());
+            o.setDeptId(2L);
+            o.setDeptIds(asSet(1L, 2L));
             o.setPostIds(asSet(1L, 2L));
         }).setId(null); // 避免 id 被赋值
         // mock 账户额度充足
@@ -129,6 +135,10 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
         assertPojoEquals(reqVO, user, "password", "id");
         assertEquals("yudaoyuanma", user.getPassword());
         assertEquals(CommonStatusEnum.ENABLE.getStatus(), user.getStatus());
+        // 管理员预先开通的多部门账号，SSO 只能匹配到该账号一次。
+        List<AdminUserDO> matches = userService.getSsoUsersByMobile(reqVO.getMobile());
+        assertEquals(1, matches.size());
+        assertEquals(userId, matches.get(0).getId());
         // 断言关联岗位
         List<UserPostDO> userPosts = userPostMapper.selectListByUserId(user.getId());
         assertEquals(1L, userPosts.get(0).getPostId());
@@ -162,6 +172,8 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
             o.setId(dbUser.getId());
             o.setSex(RandomUtil.randomEle(SexEnum.values()).getSex());
             o.setMobile(randomString());
+            o.setSmsMobile(dbUser.getMobile()); // 旧号码仅用于接收短信，不能再用于 SSO
+            o.setDeptIds(singleton(o.getDeptId()));
             o.setPostIds(asSet(2L, 3L));
         });
         // mock deptService 的方法
@@ -182,6 +194,8 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
         userService.updateUser(reqVO);
         // 断言
         AdminUserDO user = userMapper.selectById(reqVO.getId());
+        assertTrue(userService.getSsoUsersByMobile(dbUser.getMobile()).isEmpty());
+        assertEquals(user.getId(), userService.getSsoUsersByMobile(reqVO.getMobile()).get(0).getId());
         assertPojoEquals(reqVO, user, "password");
         // 断言关联岗位
         List<UserPostDO> userPosts = userPostMapper.selectListByUserId(user.getId());
@@ -329,6 +343,33 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
     }
 
     @Test
+    public void testGetSsoUsersByMobile() {
+        String mobile = "test-mobile";
+        AdminUserDO user = new AdminUserDO().setUsername("sso-a").setNickname("A").setDingId("ding-a")
+                .setMobile(mobile).setStatus(CommonStatusEnum.ENABLE.getStatus());
+        userMapper.insert(user);
+        userMapper.insert(new AdminUserDO().setUsername("sso-b").setNickname("B")
+                .setMobile("other").setSmsMobile(mobile));
+
+        List<AdminUserDO> matches = userService.getSsoUsersByMobile(mobile);
+        assertEquals(1, matches.size());
+        assertEquals(user.getId(), matches.get(0).getId());
+        assertEquals(user.getDingId(), matches.get(0).getDingId());
+        assertEquals(user.getStatus(), matches.get(0).getStatus());
+
+        // 禁用账号也占用手机号，逻辑删除的账号不参与匹配。
+        userMapper.insert(new AdminUserDO().setUsername("sso-c").setNickname("C")
+                .setMobile(mobile).setStatus(CommonStatusEnum.DISABLE.getStatus()));
+        assertEquals(2, userService.getSsoUsersByMobile(mobile).size());
+        userMapper.deleteById(user.getId());
+        matches = userService.getSsoUsersByMobile(mobile);
+        assertEquals(1, matches.size());
+        assertEquals(CommonStatusEnum.DISABLE.getStatus(), matches.get(0).getStatus());
+        assertTrue(userService.getSsoUsersByMobile("unknown").isEmpty());
+        assertTrue(userService.getSsoUsersByMobile(" ").isEmpty());
+    }
+
+    @Test
     public void testGetUserPage() {
         // mock 数据
         AdminUserDO dbUser = initGetUserPageData();
@@ -338,10 +379,7 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
         reqVO.setMobile("1560");
         reqVO.setStatus(CommonStatusEnum.ENABLE.getStatus());
         reqVO.setCreateTime(buildBetweenTime(2020, 12, 1, 2020, 12, 24));
-        reqVO.setDeptId(1L); // 其中，1L 是 2L 的父部门
-        // mock 方法
-        List<DeptDO> deptList = newArrayList(randomPojo(DeptDO.class, o -> o.setId(2L)));
-        when(deptService.getChildDeptList(eq(reqVO.getDeptId()))).thenReturn(deptList);
+        reqVO.setDeptId(1L);
 
         // 调用
         PageResult<AdminUserDO> pageResult = userService.getUserPage(reqVO);
@@ -374,6 +412,12 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
         userMapper.insert(cloneIgnoreId(dbUser, o -> o.setCreateTime(buildTime(2020, 11, 11))));
         // 测试 dept 不匹配
         userMapper.insert(cloneIgnoreId(dbUser, o -> o.setDeptId(0L)));
+        // 主部门为 2 的测试账号同时属于部门 1。
+        userDeptMemberService.saveUserDeptMembers(dbUser.getId(), 2L, asSet(1L, 2L));
+        dbUser.setSort(1L);
+        userMapper.selectList(AdminUserDO::getDeptId, 2L).stream()
+                .filter(user -> !dbUser.getId().equals(user.getId()))
+                .forEach(user -> userDeptMemberService.saveUserDeptMembers(user.getId(), 2L, asSet(1L, 2L)));
         return dbUser;
     }
 
@@ -396,6 +440,8 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
         // mock 数据
         AdminUserDO dbUser = randomAdminUserDO(o -> o.setDeptId(1L));
         userMapper.insert(dbUser);
+        userDeptMemberService.ensurePrimaryDeptMember(dbUser.getId(), dbUser.getDeptId());
+        dbUser.setSort(1L);
         // 测试 deptId 不匹配
         userMapper.insert(cloneIgnoreId(dbUser, o -> o.setDeptId(2L)));
         // 准备参数
@@ -759,6 +805,9 @@ public class AdminUserServiceImplTest extends BaseDbUnitTest {
         Consumer<AdminUserDO> consumer = (o) -> {
             o.setStatus(randomEle(CommonStatusEnum.values()).getStatus()); // 保证 status 的范围
             o.setSex(randomEle(SexEnum.values()).getSex()); // 保证 sex 的范围
+            // 直接查询 system_users 时不包含部门关联字段。
+            o.setDeptName(null);
+            o.setSort(null);
         };
         return randomPojo(AdminUserDO.class, ArrayUtils.append(consumer, consumers));
     }
