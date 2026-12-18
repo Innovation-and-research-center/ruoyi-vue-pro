@@ -31,6 +31,7 @@ import cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmTaskCandidat
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmnVariableConstants;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmHttpRequestUtils;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmInternalLoopUtils;
+import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmProcessOperationVersion;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmRegisterTaskUtils;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmTaskSmsPolicy;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmDispatchSources;
@@ -1141,8 +1142,11 @@ public class BpmTaskServiceImpl implements BpmTaskService {
 
         // 4. 校验并处理 APPROVE_USER_SELECT 当前审批人，选择下一节点审批人的逻辑
         Map<String, List<Long>> nextNodeAssignees = CollUtil.isNotEmpty(reqVO.getNextAssignees()) ? reqVO.getNextAssignees() : reqVO.getNextNodeAssignees();
+        // 操作版本在发起时固定。历史实例沿用提交时过滤在办人员的规则，旧模型新发起的实例仍可共享。
+        boolean allowManualSharing = CollUtil.isNotEmpty(nextNodeAssignees) && BpmProcessOperationVersion.isCurrent(
+                runtimeService.getVariableLocal(task.getProcessInstanceId(), BpmProcessOperationVersion.KEY));
         Map<String, Object> variables = validateAndSetNextAssignees(task.getTaskDefinitionKey(), processVariables,
-                bpmnModel, nextNodeAssignees, instance, task.getId());
+                bpmnModel, nextNodeAssignees, instance, task.getId(), allowManualSharing);
 
         // =================================================================================
         // 【第 3 道防线】：防穿透拦截！如果选的目标人均有任务，安静销毁冗余 Token
@@ -1285,7 +1289,7 @@ public class BpmTaskServiceImpl implements BpmTaskService {
                 BpmTaskSmsPolicy.prepare(runtimeService, localVariableExecutionId,
                         Collections.singletonMap(target.getId(), recipients), reqVO.getSendSms());
                 if (dispatchTargetIds.contains(target.getId())) {
-                    if (Boolean.TRUE.equals(reqVO.getSendSms()) && BpmnModelUtils.sharesManualMembers(bpmnModel, target)) {
+                    if (allowManualSharing && Boolean.TRUE.equals(reqVO.getSendSms()) && BpmnModelUtils.sharesManualMembers(bpmnModel, target)) {
                         BpmTaskSmsPolicy.requestSharedReminder(runtimeService, localVariableExecutionId, target.getId(), task.getId());
                     }
                     BpmDispatchSources.prepare(runtimeService, localVariableExecutionId, task.getId(),
@@ -1496,10 +1500,12 @@ public class BpmTaskServiceImpl implements BpmTaskService {
      * @param bpmnModel         流程模型
      * @param nextAssignees     下一个节点审批人集合（参数）
      * @param processInstance   流程实例
+     * @param allowManualSharing 当前实例是否允许进入目标节点时共享在办人员
      */
     @SuppressWarnings("unchecked")
     private Map<String, Object> validateAndSetNextAssignees(String taskDefinitionKey, Map<String, Object> variables, BpmnModel bpmnModel,
-                                                            Map<String, List<Long>> nextAssignees, ProcessInstance processInstance,String taskId) {
+                                                            Map<String, List<Long>> nextAssignees, ProcessInstance processInstance,
+                                                            String taskId, boolean allowManualSharing) {
         // simple 设计器第一个节点默认为发起人节点，不校验是否存在审批人
         if (Objects.equals(taskDefinitionKey, START_USER_NODE_ID)) {
             return variables;
@@ -1630,7 +1636,7 @@ public class BpmTaskServiceImpl implements BpmTaskService {
                 }
 
                 // 人工共享目标保留完整选人和来源，等真正进入目标时，在同一引擎命令内按在办状态合并。
-                boolean shareOnEntry = BpmnModelUtils.sharesManualMembers(bpmnModel, nextFlowNode)
+                boolean shareOnEntry = allowManualSharing && BpmnModelUtils.sharesManualMembers(bpmnModel, nextFlowNode)
                         && !BpmnModelUtils.independentDelayedTargets(bpmnModel).contains(nodeId);
                 List<Task> runningTasks = shareOnEntry ? Collections.emptyList() : taskService.createTaskQuery()
                         .processInstanceId(processInstanceId)

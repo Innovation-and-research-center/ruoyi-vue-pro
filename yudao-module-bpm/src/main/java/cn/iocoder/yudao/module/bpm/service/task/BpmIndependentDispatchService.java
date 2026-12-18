@@ -119,8 +119,11 @@ public final class BpmIndependentDispatchService {
             execution.setVariableLocal(TRACKED, true);
             CommandContextUtil.getExecutionEntityManager().findById(execution.getProcessInstanceId()).forceUpdate();
         }
+        // 旧实例即使后续产生了来源记录，也不能在会签初始化时重新进入人工共享逻辑。
         boolean manual = execution.isMultiInstanceRoot() && !delayed && !immediate
-                && BpmnModelUtils.sharesManualMembers(ProcessDefinitionUtil.getBpmnModel(execution.getProcessDefinitionId()), execution.getCurrentFlowElement());
+                && BpmnModelUtils.sharesManualMembers(ProcessDefinitionUtil.getBpmnModel(execution.getProcessDefinitionId()), execution.getCurrentFlowElement())
+                && BpmProcessOperationVersion.isCurrent(((ExecutionEntity) execution).getProcessInstance()
+                        .getVariableLocal(BpmProcessOperationVersion.KEY));
         if (delayed || immediate || manual) {
             if (immediate) execution.removeVariable(key);
             BpmDispatchSources.capture(execution, users, false);

@@ -1,9 +1,11 @@
 package cn.iocoder.yudao.module.bpm.service.task;
 
+import cn.iocoder.yudao.framework.common.exception.ServiceException;
 import cn.iocoder.yudao.module.bpm.service.message.BpmMessageService;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.behavior.BpmActivityBehaviorFactory;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.candidate.BpmTaskCandidateInvoker;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmDispatchSources;
+import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmProcessOperationVersion;
 import cn.iocoder.yudao.module.bpm.service.definition.BpmModelService;
 import cn.iocoder.yudao.module.bpm.controller.admin.task.vo.task.BpmTaskApproveReqVO;
 import org.flowable.engine.*;
@@ -16,6 +18,7 @@ import cn.hutool.extra.spring.SpringUtil;
 import cn.iocoder.yudao.module.bpm.dal.dataobject.definition.BpmUserGroupDO;
 import cn.iocoder.yudao.module.bpm.service.definition.BpmUserGroupService;
 import org.mockito.MockedStatic;
+import static cn.iocoder.yudao.module.bpm.enums.ErrorCodeConstants.PROCESS_INSTANCE_APPROVE_USER_SELECT_ASSIGNEES_IS_HAVE;
 import static org.mockito.Mockito.*;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -38,9 +41,19 @@ class BpmIndependentFlowTest {
     private String mi = "<multiInstanceLoopCharacteristics flowable:collection='${users}'/>";
 
     private void start(String sourceId) {
+        start(sourceId, currentVersion());
+    }
+
+    // 与正式发起入口一致。旧模型也可以新发起，只有历史实例没有操作版本。
+    private static Map<String, Object> currentVersion() {
+        return Collections.singletonMap(BpmProcessOperationVersion.KEY, BpmProcessOperationVersion.CURRENT);
+    }
+
+    private void start(String sourceId, Map<String, Object> variables) {
         source = sourceId;
         buildEngine(false);
         deploySynthetic();
+        instance = engine.getRuntimeService().startProcessInstanceByKey("test", variables).getId();
         wireService(tasks(source).get(0).getProcessDefinitionId());
     }
 
@@ -115,7 +128,6 @@ class BpmIndependentFlowTest {
                     + mi + "</userTask>" + flow("direct","finish","") + "<endEvent id='finish'/>";
         }
         engine.getRepositoryService().createDeployment().addString("test.bpmn20.xml", xml + "</process></definitions>").deploy();
-        instance = engine.getRuntimeService().startProcessInstanceByKey("test").getId();
     }
 
     private void wireService(String definition) {
@@ -181,10 +193,10 @@ class BpmIndependentFlowTest {
             when(groups.getUserGroupList(any())).thenReturn(Collections.singletonList(group));
             try (MockedStatic<SpringUtil> spring = mockStatic(SpringUtil.class)) {
                 spring.when(() -> SpringUtil.getBean(BpmUserGroupService.class)).thenReturn(groups);
-                instance = engine.getRuntimeService().startProcessInstanceById(definition).getId();
+                instance = engine.getRuntimeService().startProcessInstanceById(definition, currentVersion()).getId();
             }
         } else {
-            instance = engine.getRuntimeService().startProcessInstanceById(definition).getId();
+            instance = engine.getRuntimeService().startProcessInstanceById(definition, currentVersion()).getId();
         }
         wireService(definition);
         ReflectionTestUtils.setField(service,"deptMemberCandidateService",mock(BpmDeptMemberCandidateService.class));
@@ -356,9 +368,9 @@ class BpmIndependentFlowTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.MethodSource("sharedSmsCases")
-    void directorAndLeaderShareManualRecipient(boolean legacy, boolean directorFirst, boolean firstSms, boolean repeatSms) {
+    void directorAndLeaderShareManualRecipient(boolean legacyModel, boolean directorFirst, boolean firstSms, boolean repeatSms) {
         sharedDirectEntry = true;
-        legacyDirectEntry = legacy;
+        legacyDirectEntry = legacyModel;
         start("leader");
         List<String> sources = new ArrayList<>();
         String firstId = null;
@@ -397,6 +409,50 @@ class BpmIndependentFlowTest {
                     for (boolean repeatSms : Arrays.asList(false, true))
                         cases.add(org.junit.jupiter.params.provider.Arguments.of(legacy, directorFirst, firstSms, repeatSms));
         return cases;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest(name = "历史实例有来源={0}，改派时仍勾选甲={1}")
+    @org.junit.jupiter.params.provider.CsvSource({"false,false","false,true","true,false","true,true"})
+    void unversionedInstanceKeepsLegacyRecipientFiltering(boolean hasOrigins, boolean includeRunning) {
+        sharedDirectEntry = true;
+        legacyDirectEntry = true;
+        start("leader", Collections.emptyMap());
+        RuntimeService runtime = engine.getRuntimeService();
+        Task director = tasks("director").get(0);
+        Task leader = tasks(source).get(0);
+        exportApprove(director, Collections.emptyMap(), Collections.singletonMap("direct", Collections.singletonList(20L)), false);
+        Task original = tasks("direct").get(0);
+        String root = runtime.createExecutionQuery().executionId(original.getExecutionId()).singleResult().getParentId();
+        if (!hasOrigins) {
+            // 最早的任务既没有会签根来源，也没有任务快照和派发账本。
+            runtime.removeVariableLocal(root, BpmDispatchSources.SOURCES);
+            runtime.removeVariableLocal(instance, BpmDispatchSources.LEDGER_PREFIX + director.getId());
+            engine.getTaskService().removeVariableLocal(original.getId(), BpmDispatchSources.TASK_ORIGINS);
+        }
+        Object before = runtime.getVariableLocal(root, BpmDispatchSources.SOURCES);
+        assertEquals(hasOrigins, BpmDispatchSources.contains(before, director.getId()));
+        // 即使表单带入新版标识，历史单也不能升级为共享派发。
+        ServiceException duplicate = assertThrows(ServiceException.class, () -> exportApprove(leader, currentVersion(),
+                Collections.singletonMap("direct", Collections.singletonList(20L)), true));
+        assertEquals(PROCESS_INSTANCE_APPROVE_USER_SELECT_ASSIGNEES_IS_HAVE.getCode(), duplicate.getCode());
+        assertEquals(leader.getId(), tasks(source).get(0).getId());
+        assertEquals(1, tasks("direct").size());
+
+        List<Long> selected = includeRunning ? Arrays.asList(20L, 21L) : Collections.singletonList(21L);
+        exportApprove(leader, currentVersion(), Collections.singletonMap("direct", selected), true);
+        assertNull(runtime.getVariableLocal(instance, BpmProcessOperationVersion.KEY));
+        assertTrue(tasks(source).isEmpty());
+        assertEquals(2, tasks("direct").size());
+        assertEquals(before, runtime.getVariableLocal(root, BpmDispatchSources.SOURCES));
+        Task added = tasks("direct").stream().filter(t -> "21".equals(t.getAssignee())).findFirst().get();
+        assertTrue(sms(added));
+        assertFalse(sms(original));
+        assertIncoming(added, leader.getId());
+        verifyNoInteractions(messages);
+        engine.getTaskService().complete(added.getId());
+        assertEquals(original.getId(), tasks("direct").get(0).getId());
+        engine.getTaskService().complete(original.getId());
+        assertEquals(0, runtime.createExecutionQuery().processInstanceId(instance).count());
     }
 
     @Test void rolledBackSharedDispatchDoesNotSendSms() {
@@ -637,9 +693,6 @@ class BpmIndependentFlowTest {
 
     @Test void withdrawSharedDirectAndResubmit() {
         start("withdrawReview");
-        engine.getRuntimeService().setVariable(instance,
-                cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmProcessOperationVersion.KEY,
-                cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmProcessOperationVersion.CURRENT);
         String a = approve(7,20L,true,true,false);
         String b = approve(8,20L,false,false,true);
         BpmTaskWithdrawService withdrawals = withdrawals();
@@ -693,9 +746,6 @@ class BpmIndependentFlowTest {
         ReflectionTestUtils.setField(operation,"repositoryService",engine.getRepositoryService());
         ReflectionTestUtils.setField(operation,"flowableTaskService",engine.getTaskService());
         ReflectionTestUtils.setField(operation,"adminUserApi",userDirectory());
-        engine.getRuntimeService().setVariable(instance,
-                cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmProcessOperationVersion.KEY,
-                cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmProcessOperationVersion.CURRENT);
     }
 
     @Test void returnDropsOnlyReturningSourcesIntent() {
