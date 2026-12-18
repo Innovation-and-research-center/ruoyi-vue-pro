@@ -14,6 +14,7 @@ import com.aspose.words.NodeType;
 import com.aspose.words.RowFormat;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.ByteArrayInputStream;
@@ -171,6 +172,33 @@ class HistoryWorkflowWordTest {
         when(files.createFile(same(bytes), endsWith(".docx"), eq("bpm/history-workflow"),
                 eq("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))).thenReturn(url);
         assertEquals(url, controller.getPrintWordFile("901", "test-project").getCheckedData());
+    }
+
+    @Test
+    void downloadUsesTheSameTemplateAndValidatesTheSelectedInstanceWithoutUploading() throws Exception {
+        HistoryWorkflowController controller = new HistoryWorkflowController();
+        HistoryWorkflowService history = mock(HistoryWorkflowService.class);
+        FileApi files = mock(FileApi.class);
+        ReflectionTestUtils.setField(controller, "historyWorkflowService", history);
+        ReflectionTestUtils.setField(controller, "processWordService", service);
+        ReflectionTestUtils.setField(controller, "fileApi", files);
+        Map<String, Object> selected = detail("receive_doc", Collections.singletonList(
+                comment("FUGLE", "下载审批意见", "测试甲", "2025-07-03 08:30:00")));
+        when(history.getHistoryWorkflowDetail(nullable(String.class), eq("test-project"))).thenReturn(selected);
+        businessHandler("receice_doc_v2_copy_copy", Collections.singletonMap("subject", "下载收文标题"));
+
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        assertThrows(ServiceException.class, () -> controller.downloadPrintWord("900", "test-project", response));
+        assertEquals(0, response.getContentAsByteArray().length);
+        verifyNoInteractions(handlers);
+
+        controller.downloadPrintWord(null, "test-project", response);
+        assertEquals("application/vnd.openxmlformats-officedocument.wordprocessingml.document", response.getContentType());
+        assertTrue(response.getHeader("Content-Disposition").startsWith("attachment; filename*=UTF-8''"));
+        Document document = new Document(new ByteArrayInputStream(response.getContentAsByteArray()));
+        assertBookmarkCellContains(document, "bt", "下载收文标题");
+        assertBookmarkCellContains(document, "批示意见", "下载审批意见");
+        verifyNoInteractions(files);
     }
 
     private void businessHandler(String templateKey, Map<String, Object> fields) {
