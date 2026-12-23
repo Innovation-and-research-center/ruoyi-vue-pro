@@ -815,6 +815,11 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
             return;
         }
 
+        // 先保存未写入数据的原始模板行，避免首条多行/空内容污染后续克隆行
+        Row templateRow = (Row) baseRow.deepClone(true);
+        templateRow.getChildNodes(NodeType.BOOKMARK_START, true).clear();
+        templateRow.getChildNodes(NodeType.BOOKMARK_END, true).clear();
+
         Row currentRow = baseRow;
         for (int i = 0; i < comments.size(); i++) {
             PdfCommentInfo comment = comments.get(i);
@@ -822,7 +827,7 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
                     ? cn.hutool.core.date.DateUtil.format(comment.getCommentDate(), DATE_FORMAT) : "";
 
             if (i > 0) {
-                Row clonedRow = (Row) baseRow.deepClone(true);
+                Row clonedRow = (Row) templateRow.deepClone(true);
                 table.insertAfter(clonedRow, currentRow);
                 currentRow = clonedRow;
             }
@@ -855,23 +860,26 @@ public class BpmProcessWordServiceImpl implements BpmProcessWordService {
     private void setCellValue(DocumentBuilder builder, Row row, int cellIndex, String text, boolean isCenter) {
         if (row != null && cellIndex >= 0 && cellIndex < row.getCells().getCount()) {
             Cell cell = row.getCells().get(cellIndex);
-            // 保留段落样式，只清空文本内容
+            // 保留首段样式，清理多余段落和原文本内容，防止多行意见残留
             Paragraph p = cell.getFirstParagraph();
-            Run formatRun = p != null && p.getRuns().getCount() > 0
-                    ? (Run) p.getRuns().get(0).deepClone(true) : null;
-            if (p != null) {
-                p.getRuns().clear();
-            } else {
+            if (p == null) {
                 cell.ensureMinimum();
+                p = cell.getFirstParagraph();
             }
+            while (cell.getParagraphs().getCount() > 1) {
+                cell.getLastParagraph().remove();
+            }
+            Run formatRun = p.getRuns().getCount() > 0
+                    ? (Run) p.getRuns().get(0).deepClone(true) : null;
+            p.getRuns().clear();
             if (isCenter) {
-                cell.getFirstParagraph().getParagraphFormat().setAlignment(ParagraphAlignment.CENTER);
+                p.getParagraphFormat().setAlignment(ParagraphAlignment.CENTER);
                 cell.getCellFormat().setVerticalAlignment(CellVerticalAlignment.CENTER);
             } else {
-                cell.getFirstParagraph().getParagraphFormat().setAlignment(ParagraphAlignment.LEFT);
+                p.getParagraphFormat().setAlignment(ParagraphAlignment.LEFT);
                 cell.getCellFormat().setVerticalAlignment(CellVerticalAlignment.CENTER);
             }
-            builder.moveTo(cell.getFirstParagraph());
+            builder.moveTo(p);
             writeWithTemplateFormat(builder, formatRun, text);
         }
     }
