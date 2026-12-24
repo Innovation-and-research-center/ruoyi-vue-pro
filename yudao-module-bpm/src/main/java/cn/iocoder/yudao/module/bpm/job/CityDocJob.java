@@ -1,7 +1,6 @@
 package cn.iocoder.yudao.module.bpm.job;
 
 import cn.hutool.core.collection.CollUtil;
-import cn.hutool.core.date.DateTime;
 import cn.hutool.core.date.DateUtil;
 import cn.hutool.core.lang.TypeReference;
 import cn.hutool.core.util.StrUtil;
@@ -147,13 +146,8 @@ public class CityDocJob implements JobHandler {
         // 3. 准备收文参数 (receiveDocDO)
         ReceiveDocSaveReqVO receiveDocDO  =  new ReceiveDocSaveReqVO();
         receiveDocDO.setDocClass("7");
-        receiveDocDO.setYear(detail.getSourceData().getOafdFileyear());
-        String receiveYear = String.valueOf(DateTime.now().year());
-        Long numberReceiveNumber = receiveDocService.generateDocumentSequence(receiveDocDO.getDocClass(), receiveYear);
-        receiveDocDO.setDocSequence(numberReceiveNumber);
-
-        String sequenceStr = String.format("%04d", Integer.parseInt(String.valueOf(numberReceiveNumber)));
-        receiveDocDO.setReceiveDocNumber(receiveYear + "-" + receiveDocDO.getDocClass() + "-" + sequenceStr);
+        LocalDateTime receiveTime = LocalDateTime.now();
+        ReceiveDocNumbering.assign(receiveDocDO, receiveTime, receiveDocService);
         String urgency = "0";
         String remoteUrgency = sourceData.getOafdFileremergency();
         if (StrUtil.isNotEmpty(remoteUrgency)) {
@@ -178,9 +172,8 @@ public class CityDocJob implements JobHandler {
         try {
             receiveDocDO.setSendTime(DateUtil.parse(bean.getCeadCreateTime()).toLocalDateTime());
         } catch (Exception e) {
-            receiveDocDO.setSendTime(LocalDateTime.now());
+            receiveDocDO.setSendTime(receiveTime);
         }
-        receiveDocDO.setReceiveTime(LocalDateTime.now());
         receiveDocDO.setRemark(sourceData.getOafdRemark());
         receiveDocDO.setDocRange("PT"); // C# 中写死
 

@@ -1,7 +1,6 @@
 package cn.iocoder.yudao.module.bpm.job;
 
 import cn.hutool.core.collection.CollUtil;
-import cn.hutool.core.date.DateTime;
 import cn.hutool.core.date.DateUtil;
 import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.io.resource.ResourceUtil;
@@ -184,11 +183,11 @@ public class CityNoticeJob implements JobHandler {
 
         // 3.1 基础字段映射
         receiveDocDO.setDocClass("7"); // 收文类型：县市来文
-        Long numberReceiveNumber = receiveDocService.generateDocumentSequence("7");
-        receiveDocDO.setDocSequence(numberReceiveNumber);
+        LocalDateTime receiveTime = LocalDateTime.now().withNano(0);
+        ReceiveDocNumbering.assign(receiveDocDO, receiveTime, receiveDocService);
 
         // 处理发文时间
-        LocalDateTime sendDate = LocalDateTime.now().withNano(0);
+        LocalDateTime sendDate = receiveTime;
         if (StrUtil.isNotEmpty(notice.getOanoSendDate())) {
             try {
                 sendDate = DateUtil.parse(notice.getOanoSendDate()).toLocalDateTime();
@@ -196,14 +195,6 @@ public class CityNoticeJob implements JobHandler {
                 log.warn("时间解析失败，使用当前时间: {}", notice.getOanoSendDate());
             }
         }
-        receiveDocDO.setYear(String.valueOf(sendDate.getYear()));
-
-        String sequenceStr = String.format("%04d", Integer.parseInt(String.valueOf(numberReceiveNumber)));
-
-        // 拼接最终编号：2023-7-0001
-        receiveDocDO.setReceiveDocNumber(
-                sendDate.getYear()+ "-" + receiveDocDO.getDocClass() + "-" + sequenceStr
-        );
 
         receiveDocDO.setUrgencyDegree("1"); // C# 代码中先设0又设1，最终是1(平件)
         receiveDocDO.setDocRange("PT");     // C# 逻辑：普通收文
@@ -221,7 +212,6 @@ public class CityNoticeJob implements JobHandler {
         receiveDocDO.setDocSecondClass(ReceiveDocClassParser.parse(receiveDocDO.getSubject())); // 根据标题解析二级分类
 
         receiveDocDO.setSendTime(sendDate);
-        receiveDocDO.setReceiveTime(LocalDateTime.now().withNano(0));
 
         // 备注处理 (C# 中有去问号逻辑，这里简化处理)
         // receiveDocDO.setRemark(...);

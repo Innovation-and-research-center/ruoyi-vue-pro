@@ -207,18 +207,16 @@ public class DepartmentDocJob implements JobHandler {
         ReceiveDocSaveReqVO receiveDocDO = new ReceiveDocSaveReqVO();
         receiveDocDO.setDocClass("7");
 
-        LocalDateTime sendTime = parseDocumentTime(detail);
         LocalDateTime receiveTime = LocalDateTime.now().withNano(0);
-        fillReceiveDocNumber(receiveDocDO, receiveTime);
+        ReceiveDocNumbering.assign(receiveDocDO, receiveTime, receiveDocService);
+        LocalDateTime sendTime = parseDocumentTime(detail, receiveTime);
 
-        receiveDocDO.setYear(String.valueOf(sendTime.getYear()));
         receiveDocDO.setUrgencyDegree(convertUrgency(item.getCnUrgentStatus()));
         receiveDocDO.setSendDocNumber(StrUtil.blankToDefault(detail.getOafrFilecode(), detail.getOafrFilereceiveno()));
         receiveDocDO.setSubject(StrUtil.trim(detail.getOafrTitle()));
         receiveDocDO.setSendDept(detail.getOafrFiledep());
         receiveDocDO.setDocSecondClass(ReceiveDocClassParser.parse(receiveDocDO.getSubject()));
         receiveDocDO.setSendTime(sendTime);
-        receiveDocDO.setReceiveTime(receiveTime);
         receiveDocDO.setRemark(detail.getOafrFiletype());
         receiveDocDO.setDocRange("PT");
 
@@ -252,14 +250,6 @@ public class DepartmentDocJob implements JobHandler {
         log.info("【两办转部门收文】创建收文完成, cnIdos: {}, docUnique: {}, receiveDocId: {}, attachCount: {}",
                 cnIdos, docUnique, receiveDocId, attachList.size());
         return true;
-    }
-
-    private void fillReceiveDocNumber(ReceiveDocSaveReqVO receiveDocDO, LocalDateTime receiveTime) {
-        Long numberReceiveNumber = receiveDocService.generateDocumentSequence(receiveDocDO.getDocClass(),
-                String.valueOf(receiveTime.getYear()));
-        receiveDocDO.setDocSequence(numberReceiveNumber);
-        receiveDocDO.setReceiveDocNumber(String.format("%d-%s-%04d",
-                receiveTime.getYear(), receiveDocDO.getDocClass(), numberReceiveNumber));
     }
 
     private DepartmentDocDetail getDetail(String domain, String cnIdos) {
@@ -448,16 +438,16 @@ public class DepartmentDocJob implements JobHandler {
         return item != null && StrUtil.isNotBlank(item.getCnIdos());
     }
 
-    private LocalDateTime parseDocumentTime(DepartmentDocDetail detail) {
+    private LocalDateTime parseDocumentTime(DepartmentDocDetail detail, LocalDateTime receiveTime) {
         String time = StrUtil.blankToDefault(detail.getOafrFilereceivedate(), detail.getOafrCreateTime());
         if (StrUtil.isBlank(time)) {
-            return LocalDateTime.now().withNano(0);
+            return receiveTime;
         }
         try {
             return DateUtil.parse(time).toLocalDateTime();
         } catch (Exception e) {
             log.warn("【两办转部门收文】来文时间解析失败: {}", time);
-            return LocalDateTime.now().withNano(0);
+            return receiveTime;
         }
     }
 
