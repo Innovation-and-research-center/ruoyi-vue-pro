@@ -131,5 +131,6 @@ public interface ErrorCodeConstants {
 
 
     ErrorCode COMMENT_ATTACH_NOT_EXISTS = new ErrorCode(1_009_015_000, "评论附件不存在");
+    ErrorCode COMMENT_ATTACH_ACCESS_DENIED = new ErrorCode(1_009_015_001, "无权操作当前环节附件");
 
 }

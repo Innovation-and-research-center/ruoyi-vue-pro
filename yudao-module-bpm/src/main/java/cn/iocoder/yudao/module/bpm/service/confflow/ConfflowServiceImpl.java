@@ -290,7 +290,7 @@ public class ConfflowServiceImpl implements ConfflowService {
 
     private void updateConfflowAttachList(Long commId, List<ConfflowAttachDO> list) {
         if (list == null) {
-            list = new ArrayList<>();
+            return;
         }
         list.forEach(o -> o.setCommId(commId).clean());
         List<ConfflowAttachDO> oldList = confflowAttachMapper.selectListByCommId(commId);

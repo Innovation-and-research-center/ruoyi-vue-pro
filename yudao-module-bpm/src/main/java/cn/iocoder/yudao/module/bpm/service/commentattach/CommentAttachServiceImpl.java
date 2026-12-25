@@ -1,25 +1,38 @@
 package cn.iocoder.yudao.module.bpm.service.commentattach;
 
 import cn.hutool.core.collection.CollUtil;
-import org.springframework.stereotype.Service;
-import cn.iocoder.yudao.module.bpm.service.land.LandTaskAttachmentService;
-import static cn.iocoder.yudao.framework.security.core.util.SecurityFrameworkUtils.getLoginUserId;
-import javax.annotation.Resource;
-import org.springframework.validation.annotation.Validated;
-import org.springframework.transaction.annotation.Transactional;
-
-import java.util.*;
-import cn.iocoder.yudao.module.bpm.controller.admin.commentattach.vo.*;
-import cn.iocoder.yudao.module.bpm.dal.dataobject.commentattach.CommentAttachDO;
+import cn.hutool.core.util.StrUtil;
 import cn.iocoder.yudao.framework.common.pojo.PageResult;
-import cn.iocoder.yudao.framework.common.pojo.PageParam;
 import cn.iocoder.yudao.framework.common.util.object.BeanUtils;
-
+import cn.iocoder.yudao.module.bpm.controller.admin.commentattach.vo.CommentAttachPageReqVO;
+import cn.iocoder.yudao.module.bpm.controller.admin.commentattach.vo.CommentAttachSaveReqVO;
+import cn.iocoder.yudao.module.bpm.dal.dataobject.commentattach.CommentAttachDO;
+import cn.iocoder.yudao.module.bpm.dal.dataobject.confflow.ConfflowDO;
+import cn.iocoder.yudao.module.bpm.dal.dataobject.receivedoc.ReceiveDocDO;
+import cn.iocoder.yudao.module.bpm.dal.dataobject.xzfy.XzfyDO;
+import cn.iocoder.yudao.module.bpm.dal.dataobject.xzss.XzssDO;
 import cn.iocoder.yudao.module.bpm.dal.mysql.commentattach.CommentAttachMapper;
+import cn.iocoder.yudao.module.bpm.dal.mysql.confflow.ConfflowMapper;
+import cn.iocoder.yudao.module.bpm.dal.mysql.receivedoc.ReceiveDocMapper;
+import cn.iocoder.yudao.module.bpm.dal.mysql.xzfy.XzfyMapper;
+import cn.iocoder.yudao.module.bpm.dal.mysql.xzss.XzssMapper;
+import cn.iocoder.yudao.module.bpm.service.land.LandTaskAttachmentService;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import org.flowable.engine.TaskService;
+import org.flowable.task.api.DelegationState;
+import org.flowable.task.api.Task;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.validation.annotation.Validated;
+
+import javax.annotation.Resource;
+import java.util.List;
+import java.util.Objects;
 
 import static cn.iocoder.yudao.framework.common.exception.util.ServiceExceptionUtil.exception;
 import static cn.iocoder.yudao.framework.common.util.collection.CollectionUtils.convertList;
 import static cn.iocoder.yudao.framework.common.util.collection.CollectionUtils.diffList;
+import static cn.iocoder.yudao.framework.security.core.util.SecurityFrameworkUtils.getLoginUserId;
 import static cn.iocoder.yudao.module.bpm.enums.ErrorCodeConstants.*;
 
 /**
@@ -31,62 +44,173 @@ import static cn.iocoder.yudao.module.bpm.enums.ErrorCodeConstants.*;
 @Validated
 public class CommentAttachServiceImpl implements CommentAttachService {
 
+    public static final String DOC_TYPE_RECEIVE_DOC = "RECEIVE_DOC";
+    public static final String DOC_TYPE_CONFFLOW = "CONFFLOW";
+    public static final String DOC_TYPE_XZFY = "XZFY";
+    public static final String DOC_TYPE_XZSS = "XZSS";
+
     @Resource
     private CommentAttachMapper commentAttachMapper;
 
     @Resource
     private LandTaskAttachmentService landTaskAttachmentService;
 
+    @Resource
+    private TaskService flowableTaskService;
+
+    @Resource
+    private ReceiveDocMapper receiveDocMapper;
+
+    @Resource
+    private ConfflowMapper confflowMapper;
+
+    @Resource
+    private XzfyMapper xzfyMapper;
+
+    @Resource
+    private XzssMapper xzssMapper;
+
     @Override
     public Long createCommentAttach(CommentAttachSaveReqVO createReqVO) {
-        if (LandTaskAttachmentService.DOC_TYPE.equals(createReqVO.getDocType())) throw exception(LAND_ACCESS_DENIED);
-        // 插入
+        if (LandTaskAttachmentService.DOC_TYPE.equals(createReqVO.getDocType())) {
+            throw exception(LAND_ACCESS_DENIED);
+        }
+        Long loginUserId = getLoginUserId();
+        if (StrUtil.isNotBlank(createReqVO.getTaskId())) {
+            requireActiveTaskAssignee(loginUserId, createReqVO.getTaskId(),
+                    createReqVO.getDocType(), createReqVO.getDocId());
+        }
         CommentAttachDO commentAttach = BeanUtils.toBean(createReqVO, CommentAttachDO.class);
+        if (loginUserId != null && StrUtil.isBlank(commentAttach.getCreator())) {
+            commentAttach.setCreator(String.valueOf(loginUserId));
+        }
         commentAttachMapper.insert(commentAttach);
-
-        // 返回
         return commentAttach.getId();
     }
 
     @Override
     public void updateCommentAttach(CommentAttachSaveReqVO updateReqVO) {
-        // 校验存在
-        validateCommentAttachExists(updateReqVO.getId());
+        CommentAttachDO existing = validateCommentAttachExists(updateReqVO.getId());
         if (LandTaskAttachmentService.DOC_TYPE.equals(updateReqVO.getDocType())
-                || LandTaskAttachmentService.DOC_TYPE.equals(commentAttachMapper.selectById(updateReqVO.getId()).getDocType())) {
+                || LandTaskAttachmentService.DOC_TYPE.equals(existing.getDocType())) {
             throw exception(LAND_ACCESS_DENIED);
         }
-        // 更新
+        Long loginUserId = getLoginUserId();
+        if (StrUtil.isNotBlank(existing.getTaskId())) {
+            validateTaskAttachmentOwner(loginUserId, existing);
+        }
+        if (StrUtil.isNotBlank(updateReqVO.getTaskId())) {
+            requireActiveTaskAssignee(loginUserId, updateReqVO.getTaskId(),
+                    StrUtil.blankToDefault(updateReqVO.getDocType(), existing.getDocType()),
+                    StrUtil.blankToDefault(updateReqVO.getDocId(), existing.getDocId()));
+        }
         CommentAttachDO updateObj = BeanUtils.toBean(updateReqVO, CommentAttachDO.class);
         commentAttachMapper.updateById(updateObj);
     }
 
     @Override
     public void deleteCommentAttach(Long id) {
-        // 校验存在
-        validateCommentAttachExists(id);
-        if (LandTaskAttachmentService.DOC_TYPE.equals(commentAttachMapper.selectById(id).getDocType())) {
+        CommentAttachDO existing = validateCommentAttachExists(id);
+        if (LandTaskAttachmentService.DOC_TYPE.equals(existing.getDocType())) {
             landTaskAttachmentService.delete(getLoginUserId(), id);
             return;
         }
-        // 删除
+        if (StrUtil.isNotBlank(existing.getTaskId())) {
+            validateTaskAttachmentOwner(getLoginUserId(), existing);
+        }
         commentAttachMapper.deleteById(id);
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-        public void deleteCommentAttachListByIds(List<Long> ids) {
-        // 删除
+    public void deleteCommentAttachListByIds(List<Long> ids) {
+        Long loginUserId = getLoginUserId();
         for (CommentAttachDO attachment : commentAttachMapper.selectBatchIds(ids)) {
-            if (LandTaskAttachmentService.DOC_TYPE.equals(attachment.getDocType())) throw exception(LAND_ACCESS_DENIED);
+            if (LandTaskAttachmentService.DOC_TYPE.equals(attachment.getDocType())) {
+                throw exception(LAND_ACCESS_DENIED);
+            }
+            if (StrUtil.isNotBlank(attachment.getTaskId())) {
+                validateTaskAttachmentOwner(loginUserId, attachment);
+            }
         }
         commentAttachMapper.deleteByIds(ids);
-        }
+    }
 
-
-    private void validateCommentAttachExists(Long id) {
-        if (commentAttachMapper.selectById(id) == null) {
+    private CommentAttachDO validateCommentAttachExists(Long id) {
+        CommentAttachDO existing = id == null ? null : commentAttachMapper.selectById(id);
+        if (existing == null) {
             throw exception(COMMENT_ATTACH_NOT_EXISTS);
+        }
+        return existing;
+    }
+
+    private void validateTaskAttachmentOwner(Long userId, CommentAttachDO attachment) {
+        requireActiveTaskAssignee(userId, attachment.getTaskId(), attachment.getDocType(), attachment.getDocId());
+        if (StrUtil.isNotBlank(attachment.getCreator()) && !String.valueOf(userId).equals(attachment.getCreator())) {
+            throw exception(COMMENT_ATTACH_ACCESS_DENIED);
+        }
+    }
+
+    private Task requireActiveTaskAssignee(Long userId, String taskId, String docType, String docId) {
+        if (userId == null || StrUtil.isBlank(taskId) || flowableTaskService == null) {
+            throw exception(COMMENT_ATTACH_ACCESS_DENIED);
+        }
+        Task task = flowableTaskService.createTaskQuery().taskId(taskId).active().singleResult();
+        if (task == null
+                || !String.valueOf(userId).equals(task.getAssignee())
+                || task.getDelegationState() == DelegationState.PENDING) {
+            throw exception(COMMENT_ATTACH_ACCESS_DENIED);
+        }
+        String expectedProcessInstanceId = resolveBusinessProcessInstanceId(docType, docId);
+        if (expectedProcessInstanceId != null && !Objects.equals(expectedProcessInstanceId, task.getProcessInstanceId())) {
+            throw exception(COMMENT_ATTACH_ACCESS_DENIED);
+        }
+        return task;
+    }
+
+    private String resolveBusinessProcessInstanceId(String docType, String docId) {
+        if (StrUtil.isBlank(docType) || StrUtil.isBlank(docId)) {
+            return null;
+        }
+        if (DOC_TYPE_RECEIVE_DOC.equalsIgnoreCase(docType) && receiveDocMapper != null) {
+            Long id = parsePositiveLong(docId);
+            ReceiveDocDO doc = id == null ? null : receiveDocMapper.selectById(id);
+            if (doc == null) {
+                throw exception(COMMENT_ATTACH_ACCESS_DENIED);
+            }
+            return doc.getProcessInstanceId();
+        }
+        if (DOC_TYPE_CONFFLOW.equalsIgnoreCase(docType) && confflowMapper != null) {
+            Long id = parsePositiveLong(docId);
+            ConfflowDO doc = id == null ? null : confflowMapper.selectById(id);
+            if (doc == null) {
+                throw exception(COMMENT_ATTACH_ACCESS_DENIED);
+            }
+            return doc.getProcessInstanceId();
+        }
+        if (DOC_TYPE_XZFY.equalsIgnoreCase(docType) && xzfyMapper != null) {
+            XzfyDO doc = xzfyMapper.selectOne(new LambdaQueryWrapper<XzfyDO>().eq(XzfyDO::getXmGuid, docId));
+            if (doc == null) {
+                throw exception(COMMENT_ATTACH_ACCESS_DENIED);
+            }
+            return doc.getProcessInstanceId();
+        }
+        if (DOC_TYPE_XZSS.equalsIgnoreCase(docType) && xzssMapper != null) {
+            XzssDO doc = xzssMapper.selectOne(new LambdaQueryWrapper<XzssDO>().eq(XzssDO::getXmGuid, docId));
+            if (doc == null) {
+                throw exception(COMMENT_ATTACH_ACCESS_DENIED);
+            }
+            return doc.getProcessInstanceId();
+        }
+        return null;
+    }
+
+    private Long parsePositiveLong(String value) {
+        try {
+            long id = Long.parseLong(value);
+            return id > 0 ? id : null;
+        } catch (NumberFormatException ignored) {
+            return null;
         }
     }
 
@@ -111,22 +235,24 @@ public class CommentAttachServiceImpl implements CommentAttachService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void saveCommentAttachList(String docId, String docType, List<CommentAttachDO> list) {
-        if (LandTaskAttachmentService.DOC_TYPE.equals(docType)) throw exception(LAND_ACCESS_DENIED);
+        if (LandTaskAttachmentService.DOC_TYPE.equals(docType)) {
+            throw exception(LAND_ACCESS_DENIED);
+        }
+        // 未传 fileList 或为 null 表示本次更新不修改主附件，避免误删已有主附件
         if (list == null) {
-            list = new ArrayList<>();
+            return;
         }
 
-        // 核心修改：遍历时同时设置 docId 和 docType
-        list.forEach(o -> o.setDocId(docId).setDocType(docType).clean());
+        // 主表单仅维护基础附件（taskId 为空），与各节点办理附件隔离
+        list.forEach(o -> o.setDocId(docId).setDocType(docType).setTaskId(null).clean());
 
-        // 核心修改：查询老数据时，带上 docType 条件
         List<CommentAttachDO> oldList = commentAttachMapper.selectList(
-                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<CommentAttachDO>()
+                new LambdaQueryWrapper<CommentAttachDO>()
                         .eq(CommentAttachDO::getDocId, docId)
                         .eq(CommentAttachDO::getDocType, docType)
+                        .and(w -> w.isNull(CommentAttachDO::getTaskId).or().eq(CommentAttachDO::getTaskId, ""))
         );
 
-        // 比对新老数据，得出需要新增、修改、删除的集合 (这部分逻辑不变)
         List<List<CommentAttachDO>> diffList = diffList(oldList, list, (oldVal, newVal) -> {
             boolean same = cn.hutool.core.util.ObjectUtil.equal(oldVal.getId(), newVal.getId());
             if (same) {
@@ -135,7 +261,6 @@ public class CommentAttachServiceImpl implements CommentAttachService {
             return same;
         });
 
-        // 批量执行操作
         if (CollUtil.isNotEmpty(diffList.get(0))) {
             commentAttachMapper.insertBatch(diffList.get(0));
         }
@@ -152,21 +277,22 @@ public class CommentAttachServiceImpl implements CommentAttachService {
         if (LandTaskAttachmentService.DOC_TYPE.equals(docType)) {
             landTaskAttachmentService.validateRead(getLoginUserId(), docId);
         }
-        // 核心修改：追加 docType 过滤
         return commentAttachMapper.selectList(
-                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<CommentAttachDO>()
+                new LambdaQueryWrapper<CommentAttachDO>()
                         .eq(CommentAttachDO::getDocId, docId)
                         .eq(CommentAttachDO::getDocType, docType)
                         .eq(CommentAttachDO::getDeleted, false)
+                        .orderByAsc(CommentAttachDO::getCreateTime, CommentAttachDO::getId)
         );
     }
 
     @Override
     public void deleteCommentAttach(String docId, String docType) {
-        if (LandTaskAttachmentService.DOC_TYPE.equals(docType)) throw exception(LAND_ACCESS_DENIED);
-        // 核心修改：追加 docType 过滤
+        if (LandTaskAttachmentService.DOC_TYPE.equals(docType)) {
+            throw exception(LAND_ACCESS_DENIED);
+        }
         commentAttachMapper.delete(
-                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<CommentAttachDO>()
+                new LambdaQueryWrapper<CommentAttachDO>()
                         .eq(CommentAttachDO::getDocId, docId)
                         .eq(CommentAttachDO::getDocType, docType)
         );

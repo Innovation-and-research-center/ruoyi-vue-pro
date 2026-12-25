@@ -624,12 +624,18 @@ public class ReceiveDocServiceImpl implements ReceiveDocService {
     }
 
     private void createReceiveDocAttachList(Long receiveDocId, List<ReceiveDocAttachDO> list) {
+        if (CollUtil.isEmpty(list)) {
+            return;
+        }
         list.forEach(o -> o.setReceiveDocId(receiveDocId).clean());
         receiveDocAttachMapper.insertBatch(list);
     }
 
 
     private void updateReceiveDocAttachList(Long receiveDocId, List<ReceiveDocAttachDO> list) {
+        if (list == null) {
+            return;
+        }
         list.forEach(o -> o.setReceiveDocId(receiveDocId).clean());
         List<ReceiveDocAttachDO> oldList = receiveDocAttachMapper.selectListByReceiveDocId(receiveDocId);
         List<List<ReceiveDocAttachDO>> diffList = diffList(oldList, list, (oldVal, newVal) -> {
