@@ -128,8 +128,14 @@ public final class BpmIndependentDispatchService {
             if (immediate) execution.removeVariable(key);
             BpmDispatchSources.capture(execution, users, false);
             Set<String> reminders = BpmTaskSmsPolicy.takeSharedReminders(execution);
-            BpmTaskSmsPolicy.captureMembers(execution, users);
             Map<?, ?> sources = (Map<?, ?>) execution.getVariableLocal(BpmDispatchSources.SOURCES);
+            if (manual && !sources.isEmpty()) {
+                // 并行分支可能仍读到上一轮已消费的选人名单。本轮只创建有待派发来源的成员，
+                // 同批其他提交仍待消费的成员也在 sources 中，已办后重新明确选中也会有新来源。
+                users = new LinkedHashSet<>(users);
+                users.removeIf(user -> !sources.containsKey(String.valueOf(user)));
+            }
+            BpmTaskSmsPolicy.captureMembers(execution, users);
             if (!manual || !sources.isEmpty()) {
                 users = share((ExecutionEntity) execution, users, delayed, reminders, messageService);
             }

@@ -1,13 +1,18 @@
 package cn.iocoder.yudao.module.bpm.service.task;
 
 import cn.iocoder.yudao.framework.common.exception.ServiceException;
+import cn.iocoder.yudao.module.bpm.enums.task.BpmTaskStatusEnum;
 import cn.iocoder.yudao.module.bpm.service.message.BpmMessageService;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.behavior.BpmActivityBehaviorFactory;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.candidate.BpmTaskCandidateInvoker;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmDispatchSources;
 import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmProcessOperationVersion;
+import cn.iocoder.yudao.module.bpm.framework.flowable.core.util.BpmRestoredOpinion;
+import cn.iocoder.yudao.module.bpm.framework.flowable.core.enums.BpmnVariableConstants;
+import org.flowable.bpmn.model.BpmnModel;
 import cn.iocoder.yudao.module.bpm.service.definition.BpmModelService;
 import cn.iocoder.yudao.module.bpm.controller.admin.task.vo.task.BpmTaskApproveReqVO;
+import cn.iocoder.yudao.module.bpm.controller.admin.task.vo.task.BpmTaskReturnReqVO;
 import org.flowable.engine.*;
 import org.flowable.engine.impl.cfg.StandaloneInMemProcessEngineConfiguration;
 import org.flowable.task.api.Task;
@@ -170,7 +175,7 @@ class BpmIndependentFlowTest {
         runExportedModel(name,false,action,true);
     }
 
-    private void runExportedModel(String name, boolean repeatSms,String action, boolean independent) throws Exception {
+    private BpmnModel startExportedModel(String name, boolean independent) throws Exception {
         buildEngine(true);
         if (independent) {
             try (java.util.zip.ZipFile bundle = new java.util.zip.ZipFile(System.getProperty("bpm.release.zip"));
@@ -202,6 +207,11 @@ class BpmIndependentFlowTest {
         ReflectionTestUtils.setField(service,"deptMemberCandidateService",mock(BpmDeptMemberCandidateService.class));
         Task registration = engine.getTaskService().createTaskQuery().processInstanceId(instance).singleResult();
         engine.getTaskService().complete(registration.getId());
+        return model;
+    }
+
+    private void runExportedModel(String name, boolean repeatSms,String action, boolean independent) throws Exception {
+        BpmnModel model = startExportedModel(name, independent);
         Task first = engine.getTaskService().createTaskQuery().processInstanceId(instance).singleResult();
         boolean receipt = name.equals("收文");
         boolean meeting = name.equals("会议报告单");
@@ -300,6 +310,289 @@ class BpmIndependentFlowTest {
         assertIncoming(original,first.getId(),leader.getId());
     }
 
+    private Map<String, String> startReceipt(boolean independent) throws Exception {
+        BpmnModel model = startExportedModel("收文", independent);
+        loadCurrentVariables();
+        Map<String, String> nodes = new HashMap<>();
+        model.getMainProcess().findFlowElementsOfType(org.flowable.bpmn.model.UserTask.class)
+                .forEach(t -> nodes.put(t.getName(), t.getId()));
+        return nodes;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest(name = "{0}直接办结，独立模型={1}，领导派发={2}，恢复后退回={3}")
+    @org.junit.jupiter.params.provider.CsvSource({"主办科室,true,false,false", "协办科室,true,false,false",
+            "主办科室,true,true,false", "协办科室,true,true,false", "主办科室,false,false,false", "协办科室,false,false,false",
+            "主办科室,true,false,true", "协办科室,true,false,true", "主办科室,true,true,true", "协办科室,true,true,true"})
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bpm.model.dir", matches = ".+")
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bpm.release.zip", matches = ".+")
+    void receiptWithdrawDirectCompletion(String nodeName, boolean independent, boolean leaderFirst, boolean sendBack) throws Exception {
+        Map<String, String> nodes = startReceipt(independent);
+        String target = nodes.get(nodeName), leader = nodes.get("局领导批示");
+        boolean main = "主办科室".equals(nodeName);
+        Task director = tasks(nodes.get("主任拟办")).get(0);
+        Map<String, Object> routes = new HashMap<>();
+        Map<String, List<Long>> selected = new HashMap<>();
+        routes.put("select_node_112", "leader");
+        selected.put(leader, Arrays.asList(8L, 9L));
+        if (!leaderFirst) {
+            routes.put(main ? "select_node_115" : "select_node_114", main ? "head" : "assist");
+            selected.put(target, Collections.singletonList(20L));
+        }
+        submitApproval(director, routes, selected, false);
+        Task sender = director;
+        if (leaderFirst) {
+            sender = tasks(leader).get(0);
+            submitApproval(sender, Collections.singletonMap(main ? "select_node_134" : "select_node_133", main ? "head" : "assist"),
+                    Collections.singletonMap(target, Collections.singletonList(20L)), false);
+        }
+        Task original = tasks(target).get(0);
+        String senderNode = sender.getTaskDefinitionKey();
+        Long senderUser = Long.valueOf(sender.getAssignee());
+        Set<String> peers = new HashSet<>();
+        tasks(leader).forEach(peer -> peers.add(peer.getId()));
+        Map<String, Object> done = Collections.singletonMap(main ? "select_node_176" : "select_node_156", "end");
+        submitApproval(original, done, Collections.emptyMap(), false);
+        assertTrue(tasks(target).isEmpty());
+        assertNull(engine.getRuntimeService().getVariableLocal(instance, BpmDispatchSources.LEDGER_PREFIX + original.getId()));
+        BpmTaskWithdrawService withdrawal = withdrawals();
+        ReflectionTestUtils.setField(service, "taskWithdrawService", withdrawal);
+        assertEquals("ALL", withdrawal.mode(20L, original.getId()));
+        assertThrows(ServiceException.class, () -> service.withdrawTask(9L, original.getId(), "ALL"));
+        service.withdrawTask(20L, original.getId(), "ALL");
+        assertThrows(ServiceException.class, () -> service.withdrawTask(20L, original.getId(), "ALL"));
+        assertEquals(1, tasks(target).size());
+        Task restored = tasks(target).get(0);
+        assertEquals("20", restored.getAssignee());
+        assertNotEquals(original.getId(), restored.getId());
+        assertEquals(original.getId(), engine.getTaskService().getVariableLocal(restored.getId(), BpmRestoredOpinion.SOURCE_TASK));
+        assertFalse(sms(restored));
+        assertEquals(peers, tasks(leader).stream().map(Task::getId).collect(java.util.stream.Collectors.toSet()));
+        BpmTaskReturnService returns = new BpmTaskReturnService();
+        wireOperations(returns);
+        assertTrue(BpmDispatchSources.contains(engine.getRuntimeService().getVariable(restored.getExecutionId(),
+                BpmDispatchSources.SOURCES), sender.getId()));
+        assertTrue(returns.targets(20L, restored.getId()).stream().filter(t -> senderNode.equals(t.getTaskDefinitionKey()))
+                .flatMap(t -> t.getAssignees().stream()).anyMatch(t -> senderUser.equals(t.getId())));
+        if (sendBack) {
+            BpmTaskReturnReqVO request = new BpmTaskReturnReqVO();
+            request.setId(restored.getId());
+            request.setTargetTaskDefinitionKey(senderNode);
+            request.setTargetTaskId(sender.getId());
+            request.setReturnAssignees(Collections.singletonList(senderUser));
+            request.setReason("撤回办结后退给原派发人");
+            returns.returnTask(20L, request);
+            assertTrue(tasks(target).isEmpty());
+            assertEquals(1, tasks(senderNode).stream().filter(t -> senderUser.toString().equals(t.getAssignee())).count());
+            assertTrue(tasks(leader).stream().map(Task::getId).collect(java.util.stream.Collectors.toSet()).containsAll(peers));
+            verifyNoInteractions(messages);
+            return;
+        }
+        for (Task peer : tasks(leader)) {
+            submitApproval(peer, Collections.singletonMap("select_node_136", "end"), Collections.emptyMap(), false);
+        }
+        assertEquals(restored.getId(), tasks(target).get(0).getId());
+        submitApproval(restored, done, Collections.emptyMap(), false);
+        assertEquals(0, engine.getRuntimeService().createExecutionQuery().processInstanceId(instance).count());
+        assertThrows(ServiceException.class, () -> service.withdrawTask(20L, restored.getId(), "ALL"));
+        verifyNoInteractions(messages);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest(name = "同批协办一人转主办、一人直接办结，独立模型={0}，先办结={1}")
+    @org.junit.jupiter.params.provider.CsvSource({"true,false", "false,false", "true,true", "false,true"})
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bpm.model.dir", matches = ".+")
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "bpm.release.zip", matches = ".+")
+    void receiptWithdrawCompletionKeepsPeersDispatch(boolean independent, boolean completeFirst) throws Exception {
+        Map<String, String> nodes = startReceipt(independent);
+        String main = nodes.get("主办科室"), assist = nodes.get("协办科室");
+        submitApproval(tasks(nodes.get("主任拟办")).get(0), Collections.singletonMap("select_node_114", "assist"),
+                Collections.singletonMap(assist, Arrays.asList(20L, 21L)), false);
+        Task own = tasks(assist).stream().filter(t -> "20".equals(t.getAssignee())).findFirst().get();
+        Task peer = tasks(assist).stream().filter(t -> "21".equals(t.getAssignee())).findFirst().get();
+        Map<String, Object> done = Collections.singletonMap("select_node_156", "end");
+        if (completeFirst) submitApproval(own, done, Collections.emptyMap(), false);
+        submitApproval(peer, Collections.singletonMap("select_node_151", "head"),
+                Collections.singletonMap(main, Collections.singletonList(22L)), false);
+        if (!completeFirst) submitApproval(own, done, Collections.emptyMap(), false);
+        assertEquals(1, tasks(main).size());
+        Task target = tasks(main).get(0);
+        withdrawals().withdrawAll(20L, own.getId());
+        assertEquals(target.getId(), tasks(main).get(0).getId());
+        assertIncoming(target, peer.getId());
+        assertEquals(1, tasks(assist).size());
+        assertEquals("20", tasks(assist).get(0).getAssignee());
+        submitApproval(tasks(assist).get(0), done, Collections.emptyMap(), false);
+        submitApproval(target, Collections.singletonMap("select_node_176", "end"), Collections.emptyMap(), false);
+        assertEquals(0, engine.getRuntimeService().createExecutionQuery().processInstanceId(instance).count());
+        verifyNoInteractions(messages);
+    }
+
+    private void loadCurrentVariables() {
+        // 与实际流程实例查询一致，审批时能读到前几次提交留在流程上的选人变量。
+        when(instances.getProcessInstance(instance)).thenAnswer(call -> engine.getRuntimeService()
+                .createProcessInstanceQuery().processInstanceId(instance).includeProcessVariables().singleResult());
+    }
+
+    /** 不依赖外部模型文件。两个来源可以交给同一个人，另一路在办理，末端允许办结或继续派发。 */
+    private Task startCompletionCase(Long... users) {
+        buildEngine(true);
+        String manual = "<extensionElements><flowable:candidateStrategy>55</flowable:candidateStrategy></extensionElements>";
+        String xml = "<definitions xmlns='http://www.omg.org/spec/BPMN/20100524/MODEL' xmlns:flowable='http://flowable.org/bpmn' targetNamespace='demo'>"
+                + "<process id='completion' isExecutable='true'><startEvent id='begin'/>"
+                + flow("begin", "assign", "") + flow("begin", "second", "") + flow("begin", "peer", "")
+                + "<userTask id='assign'>" + mi + "</userTask>" + flow("assign", "work", "")
+                + "<userTask id='second'>" + mi + "</userTask>" + flow("second", "work", "")
+                + "<userTask id='peer'>" + mi + "</userTask>" + flow("peer", "join", "")
+                + "<userTask id='work'>" + manual + mi + "</userTask>"
+                + flow("work", "join", "${variables:get(next_node71) == 'finish'}")
+                + flow("work", "next", "${variables:get(next_node71) == 'send'}")
+                + "<userTask id='next'>" + manual + mi + "</userTask>" + flow("next", "join", "")
+                + "<inclusiveGateway id='join'/>" + flow("join", "end", "") + "<endEvent id='end'/></process></definitions>";
+        engine.getRepositoryService().createDeployment().addString("completion.bpmn20.xml", xml).deploy();
+        instance = engine.getRuntimeService().startProcessInstanceByKey("completion", currentVersion()).getId();
+        Task first = tasks("assign").get(0);
+        wireService(first.getProcessDefinitionId());
+        loadCurrentVariables();
+        ReflectionTestUtils.setField(service, "deptMemberCandidateService", mock(BpmDeptMemberCandidateService.class));
+        submitApproval(first, Collections.emptyMap(), Collections.singletonMap("work", Arrays.asList(users)), false);
+        return first;
+    }
+
+    private void finishWork(Task member) {
+        submitApproval(member, Collections.singletonMap("next_node71", "finish"), Collections.emptyMap(), false);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void preFixCompletionRequiresUnambiguousHistory(boolean multiple) {
+        startCompletionCase(multiple ? new Long[]{20L, 21L} : new Long[]{20L});
+        TaskService tasks = engine.getTaskService();
+        Task member = tasks("work").stream().filter(t -> "20".equals(t.getAssignee())).findFirst().get();
+        // 模拟修复前的 V2 任务，记录了可选流向，但还没有本次选择的办结出线。
+        for (Task task : tasks("work")) {
+            tasks.setVariableLocal(task.getId(), BpmnVariableConstants.TASK_VARIABLE_STATUS, BpmTaskStatusEnum.APPROVE.getStatus());
+            tasks.setVariableLocal(task.getId(), BpmDispatchSources.OPTIONS, Collections.singleton("next"));
+            tasks.complete(task.getId(), Collections.singletonMap("next_node71", "finish"));
+        }
+        BpmTaskWithdrawService withdrawal = withdrawals();
+        if (multiple) {
+            ServiceException error = assertThrows(ServiceException.class, () -> withdrawal.withdrawAll(20L, member.getId()));
+            assertTrue(error.getMessage().contains("无法确认本次是否直接办结"));
+            assertTrue(tasks("work").isEmpty());
+        } else {
+            withdrawal.withdrawAll(20L, member.getId());
+            assertEquals("20", tasks("work").get(0).getAssignee());
+        }
+    }
+
+    @Test void withdrawFinishedMeetingRestoresOnlyMeAndCanForwardAgain() {
+        startCompletionCase(20L, 21L);
+        Task member = tasks("work").stream().filter(t -> "20".equals(t.getAssignee())).findFirst().get();
+        Task peer = tasks("peer").get(0);
+        finishWork(member);
+        finishWork(tasks("work").get(0));
+        assertTrue(tasks("work").isEmpty());
+        withdrawals().withdrawAll(20L, member.getId());
+        assertEquals(1, tasks("work").size());
+        Task restored = tasks("work").get(0);
+        assertEquals("20", restored.getAssignee());
+        assertFalse(sms(restored));
+        assertEquals(peer.getId(), tasks("peer").get(0).getId());
+        submitApproval(restored, Collections.singletonMap("next_node71", "send"),
+                Collections.singletonMap("next", Collections.singletonList(30L)), false);
+        assertEquals("30", tasks("next").get(0).getAssignee());
+        engine.getTaskService().complete(peer.getId());
+        submitApproval(tasks("second").get(0), Collections.emptyMap(),
+                Collections.singletonMap("work", Collections.singletonList(22L)), false);
+        assertEquals(Collections.singletonList("22"), tasks("work").stream().map(Task::getAssignee)
+                .collect(java.util.stream.Collectors.toList()), "另一路只派丙，已完成的甲、乙不应因旧选人名单再次收到待办");
+        finishWork(tasks("work").get(0));
+        engine.getTaskService().complete(tasks("next").get(0).getId());
+        assertEquals(0, engine.getRuntimeService().createExecutionQuery().processInstanceId(instance).count());
+    }
+
+    @Test void simultaneousCompletionWithdrawalsRestoreOnlyOneTask() throws Exception {
+        startCompletionCase(20L);
+        Task member = tasks("work").get(0);
+        Task peer = tasks("peer").get(0);
+        finishWork(member);
+        BpmTaskWithdrawService withdrawal = withdrawals();
+        Runnable attempt = () -> withdrawal.withdrawAll(20L, member.getId());
+        Runnable retry = race(attempt, attempt);
+        assertThrows(ServiceException.class, retry::run);
+        assertEquals(1, tasks("work").size());
+        assertEquals("20", tasks("work").get(0).getAssignee());
+        assertEquals(peer.getId(), tasks("peer").get(0).getId());
+        verifyNoInteractions(messages);
+    }
+
+    @Test void sharedCompletionRetainsBothSendersAndUpstreamWithdrawalRemovesOnlyOne() {
+        Task first = startCompletionCase(20L);
+        Task second = tasks("second").get(0);
+        submitApproval(second, Collections.emptyMap(), Collections.singletonMap("work", Collections.singletonList(20L)), false);
+        Task member = tasks("work").get(0);
+        assertIncoming(member, first.getId(), second.getId());
+        finishWork(member);
+        BpmTaskWithdrawService withdrawal = withdrawals();
+        wireOperations(withdrawal);
+        withdrawal.withdrawAll(20L, member.getId());
+        Task restored = tasks("work").get(0);
+        assertEquals(new HashSet<>(Arrays.asList(first.getId(), second.getId())),
+                engine.getTaskService().getVariableLocal(restored.getId(), BpmDispatchSources.TASK_ORIGINS));
+        withdrawal.withdrawAll(7L, second.getId());
+        assertEquals(restored.getId(), tasks("work").get(0).getId());
+        assertEquals(Collections.singleton(first.getId()),
+                engine.getTaskService().getVariableLocal(restored.getId(), BpmDispatchSources.TASK_ORIGINS));
+        assertEquals(1, tasks("second").size());
+        verifyNoInteractions(messages);
+    }
+
+    @Test void missingDispatchLedgerAndForgedFormCannotReopenForwardedWork() {
+        startCompletionCase(20L);
+        Task member = tasks("work").get(0);
+        Map<String, Object> submitted = new HashMap<>();
+        submitted.put("next_node71", "send");
+        submitted.put(BpmDispatchSources.COMPLETION_FLOW, "fworkjoin");
+        submitApproval(member, submitted, Collections.singletonMap("next", Collections.singletonList(30L)), false);
+        Task next = tasks("next").get(0);
+        engine.getRuntimeService().removeVariableLocal(instance, BpmDispatchSources.LEDGER_PREFIX + member.getId());
+        BpmTaskWithdrawService withdrawal = withdrawals();
+        assertThrows(ServiceException.class, () -> withdrawal.withdrawAll(20L, member.getId()));
+        assertEquals(next.getId(), tasks("next").get(0).getId());
+        engine.getTaskService().complete(next.getId());
+        assertThrows(ServiceException.class, () -> withdrawal.withdrawAll(20L, member.getId()));
+        assertTrue(tasks("work").isEmpty());
+    }
+
+    @Test void oldCompletionCannotReopenAfterSamePersonReceivesAnotherRound() {
+        startCompletionCase(20L);
+        Task first = tasks("work").get(0);
+        finishWork(first);
+        submitApproval(tasks("second").get(0), Collections.emptyMap(),
+                Collections.singletonMap("work", Collections.singletonList(20L)), false);
+        Task latest = tasks("work").get(0);
+        BpmTaskWithdrawService withdrawal = withdrawals();
+        assertThrows(ServiceException.class, () -> withdrawal.withdrawAll(20L, first.getId()));
+        assertEquals(latest.getId(), tasks("work").get(0).getId());
+        finishWork(latest);
+        assertThrows(ServiceException.class, () -> withdrawal.withdrawAll(20L, first.getId()));
+        assertTrue(tasks("work").isEmpty());
+        withdrawal.withdrawAll(20L, latest.getId());
+        assertEquals(1, tasks("work").size());
+    }
+
+    @Test void waitingCompletionCannotDuplicateNewRoundForSamePerson() {
+        startCompletionCase(20L, 21L);
+        Task first = tasks("work").stream().filter(t -> "20".equals(t.getAssignee())).findFirst().get();
+        finishWork(first);
+        Task peer = tasks("work").get(0);
+        submitApproval(tasks("second").get(0), Collections.emptyMap(),
+                Collections.singletonMap("work", Collections.singletonList(20L)), false);
+        assertEquals(2, tasks("work").size());
+        assertThrows(ServiceException.class, () -> withdrawals().withdrawAll(20L, first.getId()));
+        assertEquals(2, tasks("work").size());
+        assertTrue(tasks("work").stream().anyMatch(t -> t.getId().equals(peer.getId())));
+    }
+
     private void assertIncoming(Task target, String... expected) {
         List<String> actual = new ArrayList<>();
         service.getTaskTrace(target.getId(),instance,BpmTaskServiceImpl.QUERY_TYPE_PREV).getPreviousTasks()
@@ -323,6 +616,12 @@ class BpmIndependentFlowTest {
                     .setVariables(routes).setNextAssignees(users).setSendSms(sendSms));
             return null;
         });
+    }
+
+    // 与页面相同，使用 nextNodeAssignees，各引擎命令按正式审批入口执行。
+    private void submitApproval(Task task, Map<String,Object> routes, Map<String,List<Long>> users, boolean sendSms) {
+        service.approveTask(Long.valueOf(task.getAssignee()), new BpmTaskApproveReqVO().setId(task.getId())
+                .setVariables(routes).setNextNodeAssignees(users).setSendSms(sendSms));
     }
 
     private String flow(String from, String to, String condition) {

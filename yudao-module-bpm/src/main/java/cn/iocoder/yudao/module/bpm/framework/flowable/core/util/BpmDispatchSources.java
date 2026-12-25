@@ -24,13 +24,15 @@ public final class BpmDispatchSources {
     }
 
     public static final String OPTIONS = "bpm_dispatch_options";
+    /** 本人明确提交的办结出线。OPTIONS 是可以追加的选项，不能用它反推实际流向。 */
+    public static final String COMPLETION_FLOW = "bpm_dispatch_completion_flow";
     public static final String BRANCH = "bpm_dispatch_branch";
     public static final String NEW_MEMBERS = "bpm_dispatch_new_members";
     public static final String LEDGER_PREFIX = "bpm_dispatch_ledger_";
     /** 恢复分支保存节点到来源链的映射；对应来源任务上保存链快照，不能从表单传入。 */
     public static final String RESTORED_FROM = "bpm_dispatch_restored_from";
     private static final java.util.regex.Pattern MANUAL_ROUTE = java.util.regex.Pattern.compile(
-            "\\$\\{\\s*(?:variables:get\\(\\s*['\"]?(?:select_node_\\d+|next_node\\d+)['\"]?\\s*\\)|(?:select_node_\\d+|next_node\\d+))\\s*==\\s*['\"]([^'\"]+)['\"]\\s*}");
+            "\\$\\{\\s*(?:variables:get\\(\\s*['\"]?(select_node_\\d+|next_node\\d+)['\"]?\\s*\\)|(select_node_\\d+|next_node\\d+))\\s*==\\s*['\"]([^'\"]+)['\"]\\s*}");
     private static final String PREFIX = "bpm_dispatch_pending_";
     private BpmDispatchSources() {}
 
@@ -181,7 +183,37 @@ public final class BpmDispatchSources {
         if (flow.getConditionExpression() == null) return false;
         java.util.regex.Matcher matcher = MANUAL_ROUTE.matcher(flow.getConditionExpression().trim());
         // 上诉属于新的业务阶段，不能通过追加绕过原结果选择。
-        return matcher.matches() && !"appeal".equals(matcher.group(1));
+        return matcher.matches() && !"appeal".equals(matcher.group(3));
+    }
+
+    /** 只认本次提交中唯一的人工办结选择，不从同批其他人的路由变量推断。 */
+    public static String selectedCompletionFlow(FlowNode node, Map<String, Object> submitted) {
+        if (submitted == null || submitted.isEmpty()) return null;
+        String selected = null;
+        for (SequenceFlow flow : node.getOutgoingFlows()) {
+            if (flow.getConditionExpression() == null) return null;
+            java.util.regex.Matcher route = MANUAL_ROUTE.matcher(flow.getConditionExpression().trim());
+            if (!route.matches()) return null;
+            String key = route.group(1) != null ? route.group(1) : route.group(2);
+            if (!route.group(3).equals(submitted.get(key))) continue;
+            if (selected != null || !isCompletionFlow(flow)) return null;
+            selected = flow.getId();
+        }
+        return selected;
+    }
+
+    /** 直达普通结束事件，或只经一个无条件汇合的包容网关到达普通结束事件。 */
+    public static boolean isCompletionFlow(SequenceFlow flow) {
+        if (!isOptionalManualRoute(flow)) return false;
+        FlowElement target = flow.getTargetFlowElement();
+        if (target instanceof InclusiveGateway) {
+            List<SequenceFlow> outgoing = ((InclusiveGateway) target).getOutgoingFlows();
+            if (outgoing.size() != 1) return false;
+            String condition = outgoing.get(0).getConditionExpression();
+            if (condition != null && !condition.trim().isEmpty()) return false;
+            target = outgoing.get(0).getTargetFlowElement();
+        }
+        return target instanceof EndEvent && ((EndEvent) target).getEventDefinitions().isEmpty();
     }
 
     /** 只补充模型明确声明的人工选择出线，不重新评估任何业务条件。 */

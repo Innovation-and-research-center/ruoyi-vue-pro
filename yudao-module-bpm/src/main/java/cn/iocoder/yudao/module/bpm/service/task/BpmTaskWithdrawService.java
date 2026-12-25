@@ -209,7 +209,8 @@ public class BpmTaskWithdrawService {
         if (request == null || (!all && (request.getMembers() == null || request.getMembers().isEmpty() || request.getMembers().size() > 200)))
             throw exception(TASK_WITHDRAW_INVALID, "请选择需要撤回的未完成成员");
         HistoricTaskInstance source = source(userId, request.getSourceTaskId());
-        BpmIndependentDispatchService.markRequest(repositoryService.getBpmnModel(source.getProcessDefinitionId()));
+        BpmnModel model = repositoryService.getBpmnModel(source.getProcessDefinitionId());
+        BpmIndependentDispatchService.markRequest(model);
         if (!all) requirePartialAllowed(source);
         managementService.executeCommand(context -> {
             ExecutionEntity process = CommandContextUtil.getExecutionEntityManager().findById(source.getProcessInstanceId());
@@ -221,14 +222,20 @@ public class BpmTaskWithdrawService {
             requireMemberMode(source);
             Map<String, HistoricTaskInstance> sources = withdrawalSources(source);
             Set<String> sourceIds = sources.keySet();
-            if (all && sourceIds.stream().noneMatch(id -> process.getVariableLocal(BpmDispatchSources.LEDGER_PREFIX + id) instanceof Map)
-                    && restoreWaitingMember(source, process)) return null;
-            if (sourceIds.stream().noneMatch(id -> process.getVariableLocal(BpmDispatchSources.LEDGER_PREFIX + id) instanceof Map))
-                throw exception(TASK_WITHDRAW_INVALID, "新版派发记录尚未完整生成，请稍后重试，不能降级为原版撤回");
+            boolean hasLedger = sourceIds.stream().anyMatch(id ->
+                    process.getVariableLocal(BpmDispatchSources.LEDGER_PREFIX + id) instanceof Map);
+            FlowElement sourceNode = model.getFlowElement(source.getTaskDefinitionKey());
+            boolean manualCompletion = all && !hasLedger && !director && BpmnModelUtils.sharesManualMembers(model, sourceNode);
+            if (manualCompletion) requireLatestHandling(source);
+            if (all && !hasLedger && restoreWaitingMember(source, process)) return null;
             List<VariableInstance> pending = runtimeService.createVariableInstanceQuery().processInstanceId(source.getProcessInstanceId())
                     .excludeTaskVariables().variableNameLike("bpm_dispatch_pending_%").list().stream()
                     .filter(variable -> variable.getValue() instanceof Collection
                             && !Collections.disjoint((Collection<?>) variable.getValue(), sourceIds)).collect(Collectors.toList());
+            if (!hasLedger) {
+                if (manualCompletion && pending.isEmpty() && restoreDirectCompletion(source, process, model, (UserTask) sourceNode)) return null;
+                throw exception(TASK_WITHDRAW_INVALID, "新版派发记录尚未完整生成，请稍后重试，不能降级为原版撤回");
+            }
             // 汇总网关等待其他分支时，目标尚未创建是正常状态；只允许撤销可核验的直接待汇总派发。
             if (pending.stream().anyMatch(variable -> !isWaitingJoinDispatch(source, variable)))
                 throw exception(TASK_WITHDRAW_INVALID, "本次派发尚有异步任务生成中，请稍后重试");
@@ -272,18 +279,15 @@ public class BpmTaskWithdrawService {
             if (!director || sources.values().stream().noneMatch(related -> hasRestoredSourceTask(related, process))) {
                 Set<String> waitingScopes = pending.stream().map(VariableInstance::getExecutionId).collect(Collectors.toSet());
                 if (waitingScopes.size() > 1) throw exception(TASK_WITHDRAW_INVALID, "待汇总派发分属不同执行范围，暂不能撤回");
-                boolean originalRestored = BpmnModelUtils.isIndependent(repositoryService.getBpmnModel(
-                        source.getProcessDefinitionId()).getFlowElement(source.getTaskDefinitionKey()))
+                boolean originalRestored = BpmnModelUtils.isIndependent(sourceNode)
                         && restoreWaitingMember(source, process);
                 if (!originalRestored) restoreSource(source, process, waitingScopes.isEmpty() ? null
-                        : CommandContextUtil.getExecutionEntityManager().findById(waitingScopes.iterator().next()));
+                        : CommandContextUtil.getExecutionEntityManager().findById(waitingScopes.iterator().next()), Collections.emptySet());
             }
             for (String scopeId : pending.stream().map(VariableInstance::getExecutionId).collect(Collectors.toSet())) {
                 ExecutionEntity scope = CommandContextUtil.getExecutionEntityManager().findById(scopeId);
                 for (HistoricTaskInstance related : sources.values()) {
-                    UserTask sourceNode = (UserTask) repositoryService.getBpmnModel(related.getProcessDefinitionId())
-                            .getFlowElement(related.getTaskDefinitionKey());
-                    BpmDispatchSources.withdrawPending(scope, related.getId(), sourceNode);
+                    BpmDispatchSources.withdrawPending(scope, related.getId(), (UserTask) model.getFlowElement(related.getTaskDefinitionKey()));
                 }
             }
             List<ExecutionEntity> emptyRoots = new ArrayList<>();
@@ -324,6 +328,52 @@ public class BpmTaskWithdrawService {
             }
         }
         return false;
+    }
+
+    /** 原会签仍在等待时也可能已有新一轮派发，不能从较早的已办恢复出第二份待办。 */
+    private void requireLatestHandling(HistoricTaskInstance source) {
+        for (HistoricTaskInstance other : historyService.createHistoricTaskInstanceQuery()
+                .processInstanceId(source.getProcessInstanceId()).taskDefinitionKey(source.getTaskDefinitionKey())
+                .taskAssignee(source.getAssignee()).list()) {
+            if (source.getId().equals(other.getId())) continue;
+            if (other.getEndTime() == null) throw exception(TASK_WITHDRAW_FAIL_ALREADY_RUNNING);
+            if (!other.getCreateTime().before(source.getEndTime()))
+                throw exception(TASK_WITHDRAW_INVALID, "该环节已有后续办理，请刷新后查看最新任务");
+        }
+    }
+
+    /** 会签已收尾、流程仍在运行。仅撤销本人明确的办结动作，不能拿空账本当作办结凭据。 */
+    private boolean restoreDirectCompletion(HistoricTaskInstance source, ExecutionEntity process, BpmnModel model, UserTask node) {
+        if (source.getExecutionId() == null || CommandContextUtil.getExecutionEntityManager().findById(source.getExecutionId()) != null
+                || process.hasVariableLocal(BpmDispatchSources.LEDGER_PREFIX + source.getId())) return false;
+        if (BpmnModelUtils.isIndependent(node) || BpmnModelUtils.independentDelayedTargets(model).contains(node.getId())) return false;
+        Object completion = source.getTaskLocalVariables().get(BpmDispatchSources.COMPLETION_FLOW);
+        if (completion == null) {
+            if (!hasUniqueCompletionHistory(source, node)) return false;
+        } else if (node.getOutgoingFlows().stream().noneMatch(flow ->
+                completion.equals(flow.getId()) && BpmDispatchSources.isCompletionFlow(flow))) return false;
+
+        Object incoming = source.getTaskLocalVariables().get(BpmDispatchSources.TASK_ORIGINS);
+        Collection<?> origins = incoming instanceof Collection ? (Collection<?>) incoming : Collections.emptySet();
+        restoreSource(source, process, null, origins);
+        writeWithdrawalComment(source, Long.valueOf(source.getAssignee()), "撤回本人的办理完成，恢复待办");
+        return true;
+    }
+
+    /** 修复前的新版单据没有办结标记。仅当该节点唯一一次办理、且唯一实际出线为办结时才可追溯。 */
+    private boolean hasUniqueCompletionHistory(HistoricTaskInstance source, UserTask node) {
+        if (!(source.getTaskLocalVariables().get(BpmDispatchSources.OPTIONS) instanceof Collection)
+                || node.getOutgoingFlows().stream().noneMatch(BpmDispatchSources::isCompletionFlow)) return false;
+        if (historyService.createHistoricTaskInstanceQuery().processInstanceId(source.getProcessInstanceId())
+                .taskDefinitionKey(node.getId()).count() != 1) {
+            throw exception(TASK_WITHDRAW_INVALID, "该环节有多条历史任务，无法确认本次是否直接办结，不能撤回");
+        }
+        Set<String> outgoing = node.getOutgoingFlows().stream().map(SequenceFlow::getId).collect(Collectors.toSet());
+        List<String> taken = historyService.createHistoricActivityInstanceQuery().processInstanceId(source.getProcessInstanceId())
+                .activityType("sequenceFlow").list().stream().map(activity -> activity.getActivityId())
+                .filter(outgoing::contains).collect(Collectors.toList());
+        return taken.size() == 1 && node.getOutgoingFlows().stream().anyMatch(flow ->
+                taken.get(0).equals(flow.getId()) && BpmDispatchSources.isCompletionFlow(flow));
     }
 
     /** 尚未汇总转出的并行会签，撤回的是原成员的完成动作，不新增会签分支或人数。 */
@@ -458,7 +508,8 @@ public class BpmTaskWithdrawService {
         return false;
     }
 
-    private void restoreSource(HistoricTaskInstance source, ExecutionEntity process, ExecutionEntity waitingScope) {
+    private void restoreSource(HistoricTaskInstance source, ExecutionEntity process, ExecutionEntity waitingScope,
+                               Collection<?> incomingSources) {
         BpmnModel model = repositoryService.getBpmnModel(source.getProcessDefinitionId());
         FlowElement element = model.getFlowElement(source.getTaskDefinitionKey());
         if (!(element instanceof UserTask) || ((UserTask) element).getSubProcess() != null)
@@ -526,6 +577,11 @@ public class BpmTaskWithdrawService {
         }
         if (!BpmRegisterTaskUtils.isRegisterTask(node)) branch.setVariableLocal(BpmDispatchSources.NEW_MEMBERS,
                 Collections.singletonMap(node.getId(), new LinkedHashSet<>(Collections.singleton(Long.valueOf(source.getAssignee())))));
+        // 恢复直接办结的待办时，保留原来共享的所有转入来源，供退回和上游精确撤回使用。
+        for (Object sender : incomingSources) {
+            BpmDispatchSources.prepare(runtimeService, branch.getId(), sender.toString(),
+                    Collections.singletonMap(node.getId(), Collections.singletonList(Long.valueOf(source.getAssignee()))));
+        }
         if (BpmnModelUtils.independentDelayedTargets(model).contains(node.getId())) {
             BpmDispatchSources.prepareDefault(runtimeService, branch.getId(), source.getId(), node.getId());
         }

@@ -1271,6 +1271,18 @@ public class BpmTaskServiceImpl implements BpmTaskService {
                     localVariableExecutionId, (FlowNode) currentFlowElement);
         }
         Set<String> controlled = BpmnModelUtils.independentDelayedTargets(bpmnModel);
+        // 会签汇总出线可能含同批其他人选的目标。本人只选办结、没有派人时，在任务上保留办结出线。
+        // 自动选人、受控目标即使没显式选人也会产生派发，不能当作本人直接办结。
+        if (CollUtil.isEmpty(reqVO.getAddSignUserIds()) && BpmnModelUtils.sharesManualMembers(bpmnModel, currentFlowElement)) {
+            String completionFlow = BpmDispatchSources.selectedCompletionFlow((FlowNode) currentFlowElement, reqVO.getVariables());
+            if (completionFlow != null && dispatchTargetIds.stream().allMatch(id -> !controlled.contains(id)
+                    && (nextNodeAssignees == null || CollUtil.isEmpty(nextNodeAssignees.get(id)))
+                    && ObjUtil.equals(parseCandidateStrategy(bpmnModel.getFlowElement(id)), BpmTaskCandidateStrategyEnum.MANUAL_SELECTED.getStrategy()))
+                    && BpmProcessOperationVersion.isCurrent(runtimeService.getVariableLocal(
+                            task.getProcessInstanceId(), BpmProcessOperationVersion.KEY))) {
+                taskService.setVariableLocal(task.getId(), BpmDispatchSources.COMPLETION_FLOW, completionFlow);
+            }
+        }
         for (String target : dispatchTargetIds) {
             if (controlled.contains(target)) {
                 BpmDispatchSources.prepareDefault(runtimeService, localVariableExecutionId, task.getId(), target);
